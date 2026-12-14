@@ -47,11 +47,65 @@ def test_post_launch_pull_happens_once_and_catches_up_for_60_days():
     assert followers([launched(1, "2026-08-20")], before_launch) == []  # day 61: past the window
 
 
-def test_players_pull_once_after_35_days():
-    assert (0, "players", 1) not in jobs(history=[launched(1, "2026-09-16")])  # day 34
-    assert (0, "players", 1) in jobs(history=[launched(1, "2026-09-15")])      # day 35
-    done = pulled(1, "players", "2026-10-19T19:00:00+00:00")
-    assert (0, "players", 1) not in jobs(history=[launched(1, "2026-09-15")], state=done)
+def test_players_seek_to_day_31_at_any_age_since_the_backfill_start():
+    got = {(j.kind, j.appid): j for j in cg.plan([], [launched(1, "2026-09-18"), launched(2, "2026-09-19"),
+                                                      launched(3, "2025-01-10"), launched(4, "2024-03-01")], {}, TODAY, POLICY)}
+    assert got[("players", 1)].until == datetime(2026, 10, 19, tzinfo=timezone.utc)   # day 32
+    assert got[("players", 1)].since == datetime(2026, 9, 17, tzinfo=timezone.utc)
+    assert ("players", 2) not in got                                                  # day 31
+    assert ("players", 3) in got                                                      # old, never pulled
+    assert ("players", 4) not in got                                                  # before 2024-03-15
+
+
+def test_old_players_with_no_data_wait_but_failed_requests_retry():
+    old = launched(1, "2025-01-10")
+    nodata = {("players", 1): {"appid": "1", "kind": "players", "status": "ok", "tries": "1", "points": "0",
+                               "last_pulled": "2026-09-01T19:00:00+00:00", "last_tried": "2026-09-01T19:00:00+00:00",
+                               "last_observed_at": ""}}
+    assert ("players", 1) not in {(j.kind, j.appid) for j in cg.plan([], [old], nodata, TODAY, POLICY)}
+    failed = {("players", 1): {**nodata[("players", 1)], "status": "error"}}
+    assert ("players", 1) in {(j.kind, j.appid) for j in cg.plan([], [old], failed, TODAY, POLICY)}
+
+
+def test_rows_from_the_old_policy_are_not_pulled_again():
+    state = {**pulled(1, "players", "2026-09-20T19:00:00+00:00"), **pulled(1, "followers", "2026-08-30T19:00:00+00:00")}
+    assert jobs(history=[launched(1, "2026-08-20")], state=state) == []
+
+
+def test_refresh_before_pulls_launched_and_upcoming_games_once():
+    policy = cg.Policy(refresh_before=date(2026, 10, 20))
+    state = {**pulled(1, "followers", "2026-01-05T19:00:00+00:00"), **pulled(2, "followers", "2026-10-20T19:00:00+00:00"),
+             **pulled(3, "followers", "2026-09-01T19:00:00+00:00")}
+    got = {(j.kind, j.appid): j for j in cg.plan([upcoming(3)], [launched(1, "2025-12-01"), launched(2, "2025-12-01")],
+                                                 state, TODAY, policy) if j.kind == "followers"}
+    assert set(got) == {("followers", 1), ("followers", 3)}
+    assert got[("followers", 1)].priority == 4
+    assert got[("followers", 1)].since == datetime.fromisoformat("2026-01-05T19:00:00+00:00")
+    assert jobs(history=[launched(1, "2025-12-01")], state=state) == [(0, "players", 1)]  # no refresh without the flag
+
+
+def test_refresh_pulls_games_the_other_jobs_gave_up_on():
+    row = {"appid": "1", "kind": "followers", "last_pulled": "2026-01-05T19:00:00+00:00",
+           "last_tried": "2026-01-05T19:00:00+00:00", "status": "null", "last_observed_at": "", "points": "0",
+           "tries": "5"}
+    got = cg.plan([], [launched(1, "2025-12-01")], {("followers", 1): row}, TODAY, cg.Policy(refresh_before=TODAY))
+    assert [(j.priority, j.kind) for j in got if j.kind == "followers"] == [(4, "followers")]
+
+
+def test_interleave_gives_players_their_share_then_followers():
+    todo = cg.plan([], [launched(i, "2026-09-01") for i in (1, 2, 3)], {}, TODAY, POLICY)
+    order = [(j.kind, j.appid) for j in cg.interleave(todo, players_slots=1)]
+    assert order == [("players", 1), ("followers", 1), ("followers", 2), ("followers", 3), ("players", 2), ("players", 3)]
+    assert [j.kind for j in cg.interleave(todo, players_slots=0)][:3] == ["followers"] * 3
+
+
+def test_interleave_puts_resumes_first():
+    state = {("followers", 9): {"appid": "9", "kind": "followers", "status": "partial", "points": "5", "tries": "0",
+                                "last_pulled": "2026-10-19T19:00:00+00:00", "last_tried": "2026-10-19T19:00:00+00:00",
+                                "last_observed_at": "2026-10-19T00:00:00+00:00", "resume_cursor": "2025-01-01T00:00:00Z",
+                                "resume_before": "2025-01-02T00:00:00+00:00", "resume_since": ""}}
+    todo = cg.interleave(cg.plan([], [launched(1, "2026-09-01")], state, TODAY, POLICY), players_slots=5)
+    assert (todo[0].kind, todo[0].appid, todo[0].cursor) == ("followers", 9, "2025-01-01T00:00:00Z")
 
 
 def test_upcoming_games_with_a_date_or_rank_refresh_every_60_days():
@@ -78,13 +132,16 @@ def test_backfill_order_and_cutoff():
             launched(5, "2025-06-01", reviews=50, free=1),  # free: group 2
             launched(6, "2025-06-01", reviews=0)]       # group 2
     assert [a for p, _, a in jobs(history=hist) if p == 3] == [4, 3, 2, 5, 6]
-    assert jobs(history=hist, state=pulled(4, "followers", "2026-10-01T00:00:00+00:00"))[0][2] == 3
+    assert [a for p, _, a in jobs(history=hist, state=pulled(4, "followers", "2026-10-01T00:00:00+00:00"))
+            if p == 3][0] == 3
 
 
 def test_priorities_are_ordered_and_each_game_appears_once_per_kind():
-    hist = [launched(1, "2026-10-12"), launched(2, "2025-06-01")]
-    got = jobs(snapshot=[upcoming(3)], history=hist)
-    assert got == [(1, "followers", 1), (2, "followers", 3), (3, "followers", 2)]
+    hist = [launched(1, "2026-10-12"), launched(2, "2025-06-01"), launched(4, "2025-06-01")]
+    state = {**pulled(4, "followers", "2026-01-05T19:00:00+00:00"), **pulled(4, "players", "2025-07-10T19:00:00+00:00")}
+    got = cg.plan([upcoming(3)], hist, state, TODAY, cg.Policy(refresh_before=TODAY))
+    assert [(j.priority, j.kind, j.appid) for j in got] == [
+        (0, "players", 2), (1, "followers", 1), (2, "followers", 3), (3, "followers", 2), (4, "followers", 4)]
 
 
 # -- running -----------------------------------------------------------------
@@ -167,7 +224,8 @@ def test_run_skips_a_failing_game_and_leaves_it_due(tmp_path):
     assert (failed["status"], failed["tries"], failed["last_pulled"], failed["last_observed_at"]) == ("error", "1", "", "")
     # due again the next day, as a backfill game and as an upcoming game
     tomorrow = date(2026, 10, 21)
-    assert [j.appid for j in cg.plan([], [launched(1, "2025-06-01")], state, tomorrow, POLICY)] == [1]
+    assert [(j.kind, j.appid) for j in cg.plan([], [launched(1, "2025-06-01")], state, tomorrow, POLICY)
+            if j.kind == "followers"] == [("followers", 1)]
     assert [j.appid for j in cg.plan([upcoming(1)], [], state, tomorrow, POLICY)] == [1]
 
 
@@ -238,10 +296,42 @@ def test_main_without_key_fails_loudly(tmp_path, monkeypatch):
         cg.main(["--data-dir", str(data), "--gp-dir", str(tmp_path / "gp"), "--today", "2026-10-20"])
 
 
-def test_players_never_pulled_are_caught_up_until_day_60():
-    assert (0, "players", 1) in jobs(history=[launched(1, "2026-09-08")])      # day 42
-    assert (0, "players", 1) in jobs(history=[launched(1, "2026-08-21")])      # day 60: two pages
-    assert (0, "players", 1) not in jobs(history=[launched(1, "2026-08-20")])  # day 61
+def test_a_players_pull_starts_at_its_seek_point(tmp_path):
+    client = FakeGP({1: [page("players", ("2026-10-18T10:00:00", 40))]})
+    todo = [j for j in cg.plan([], [launched(1, "2026-09-18")], {}, TODAY, POLICY) if j.kind == "players"]
+    run(tmp_path, client, todo, {})
+    assert client.calls[0][1]["cursor"] == "2026-10-19T00:00:00Z"
+
+
+def test_main_puts_players_after_post_launch_followers_when_their_share_is_0(tmp_path, monkeypatch):
+    monkeypatch.delenv("GP_API_KEY", raising=False)
+    monkeypatch.setenv("GP_PLAYERS_SHARE", "0")
+    data = tmp_path / "data"
+    storage.write_csv(data / "upcoming" / "snapshots" / "2026-10-20.csv.gz", [upcoming(9)],
+                      ["appid", "precision", "date_end", "wishlist_rank"])
+    storage.write_csv(data / "history" / "games.csv", [launched(i, "2026-09-01") for i in (1, 2)],
+                      list(launched(1, "2026-09-01")))
+    orders = []
+    real = cg.interleave
+
+    def spy(todo, players_slots):
+        ordered = real(todo, players_slots)
+        orders.append([(j.priority, j.kind) for j in ordered])
+        return ordered
+
+    monkeypatch.setattr(cg, "interleave", spy)
+    args = ["--data-dir", str(data), "--gp-dir", str(tmp_path / "gp"), "--today", "2026-10-20", "--dry-run"]
+    players_last = [(1, "followers"), (1, "followers"), (0, "players"), (0, "players"), (2, "followers")]
+    assert cg.main(args + ["--budget", "100"]) == 0
+    assert orders[-1] == players_last
+    cg.main(args + ["--budget", "4", "--players-share", "0.5"])    # the flag wins over the env: 2 slots
+    assert orders[-1][:2] == [(0, "players")] * 2
+    cg.main(args + ["--budget", "3", "--players-share", "0.25"])   # a share that rounds to 0 slots
+    assert orders[-1] == players_last
+    storage.write_csv(tmp_path / "gp" / "runs.csv", [{"date": "2026-10-20", "started_at": "x", "requests": 101}],
+                      cg.RUN_FIELDS)
+    cg.main(args + ["--budget", "100", "--players-share", "1"])    # no budget left
+    assert orders[-1] == players_last
 
 
 def test_run_stops_when_429s_persist_after_the_clients_retries(tmp_path):
@@ -261,14 +351,16 @@ def test_a_pull_cut_short_by_the_budget_is_kept_and_resumed(tmp_path):
     assert (row["status"], row["resume_cursor"], row["resume_since"]) == ("partial", "2026-10-19T00:00:00", "")
     assert len(storage.read_csv(tmp_path / "followers" / "2026-10-20.csv.gz")) == 1
     # the next day it goes on from the cursor, not from the newest point
-    nxt = cg.plan([], [launched(1, "2025-06-01")], state, date(2026, 10, 21), POLICY)
+    nxt = [j for j in cg.plan([], [launched(1, "2025-06-01")], state, date(2026, 10, 21), POLICY)
+           if j.kind == "followers"]
     assert [(j.priority, j.appid, j.cursor, j.since) for j in nxt] == [(0, 1, "2026-10-19T00:00:00", None)]
 
 
 # -- missing data is retried, within limits -------------------------------------
 
-def _plan(state, *, history=(), snapshot=(), today=TODAY):
-    return [(j.priority, j.kind, j.appid) for j in cg.plan(list(snapshot), list(history), state, today, POLICY)]
+def _plan(state, *, history=(), snapshot=(), today=TODAY, kind=None):
+    return [(j.priority, j.kind, j.appid) for j in cg.plan(list(snapshot), list(history), state, today, POLICY)
+            if kind in (None, j.kind)]
 
 
 def test_post_launch_followers_missing_then_available_is_retried_and_recovered(tmp_path):
@@ -317,6 +409,7 @@ def test_players_with_no_data_are_retried_inside_the_post_launch_window():
            "last_tried": "2026-10-10T19:00:00+00:00", "status": "null", "last_observed_at": "", "points": "0",
            "tries": "1"}
     assert (0, "players", 1) in _plan({("players", 1): row}, history=[launched(1, "2026-09-05")])     # day 45
+    assert (0, "players", 1) in _plan({("players", 1): row}, history=[launched(1, "2026-08-21")])     # day 60
     assert (0, "players", 1) not in _plan({("players", 1): row}, history=[launched(1, "2026-08-20")])  # day 61
     got = {**row, "status": "ok", "tries": "0", "points": "900"}
     assert (0, "players", 1) not in _plan({("players", 1): got}, history=[launched(1, "2026-09-05")])
@@ -326,10 +419,10 @@ def test_backfill_retries_failed_requests_but_not_confirmed_missing_data():
     hist = [launched(1, "2025-06-01")]
     error = {"appid": "1", "kind": "followers", "last_pulled": "", "last_tried": "2026-10-19T19:00:00+00:00",
              "status": "error", "last_observed_at": "", "points": "0", "tries": "1"}
-    assert _plan({("followers", 1): error}, history=hist) == [(3, "followers", 1)]
-    assert _plan({("followers", 1): {**error, "tries": "2"}}, history=hist) == []  # waits 2 days
+    assert _plan({("followers", 1): error}, history=hist, kind="followers") == [(3, "followers", 1)]
+    assert _plan({("followers", 1): {**error, "tries": "2"}}, history=hist, kind="followers") == []  # waits 2 days
     missing = {**error, "status": "not_in_dataset", "last_pulled": "2026-10-01T19:00:00+00:00"}
-    assert _plan({("followers", 1): missing}, history=hist) == []
+    assert _plan({("followers", 1): missing}, history=hist, kind="followers") == []
 
 
 def test_a_failed_refresh_keeps_earlier_data(tmp_path):
@@ -387,11 +480,15 @@ class PagedGP:
                 "nextCursor": nxt}
 
 
+def _followers_plan(snapshot, hist, state, today, policy=POLICY):
+    return [j for j in cg.plan(snapshot, hist, state, today, policy) if j.kind == "followers"]  # PagedGP has no players
+
+
 def _collect_days(tmp_path, client, days, hist):
     state = {}
     for d in range(days):
         now = datetime(2026, 10, 20 + d, 19, tzinfo=timezone.utc)
-        cg.run(cg.plan([], hist, state, now.date(), POLICY), client, "KEY", state, tmp_path, now, 900)
+        cg.run(_followers_plan([], hist, state, now.date()), client, "KEY", state, tmp_path, now, 900)
     return state
 
 
@@ -421,17 +518,13 @@ def test_a_refresh_after_a_partial_pull_does_not_skip_the_gap(tmp_path):
     hist = [launched(1, "2025-06-01")]
     state = {}
     now = datetime(2026, 10, 20, 19, tzinfo=timezone.utc)
-    cg.run(cg.plan([], hist, state, now.date(), POLICY), client, "KEY", state, tmp_path, now, 900)
+    cg.run(_followers_plan([], hist, state, now.date()), client, "KEY", state, tmp_path, now, 900)
     assert state[("followers", 1)]["status"] == "partial"
     # an upcoming-game refresh is held back until the older pages are in
-    assert [(j.priority, j.cursor is not None) for j in cg.plan([upcoming(1)], hist, state, date(2026, 10, 21),
-                                                                 POLICY)] == [(0, True)]
-
-
-def test_players_come_before_follower_catch_up():
-    # a game on day 41 must get its players pull before any followers catch-up uses the budget
-    hist = [launched(1, "2026-10-12"), launched(2, "2026-09-09"), launched(3, "2026-09-15")]
-    assert jobs(history=hist)[:3] == [(0, "players", 2), (0, "players", 3), (1, "followers", 2)]
+    assert [(j.priority, j.cursor is not None)
+            for j in _followers_plan([upcoming(1)], hist, state, date(2026, 10, 21))] == [(0, True)]
+    # and so is a --refresh-before one, also on a day the resume waits
+    assert _followers_plan([upcoming(1)], hist, state, now.date(), cg.Policy(refresh_before=date(2026, 10, 22))) == []
 
 
 def test_a_killed_run_has_already_counted_its_requests(tmp_path):
