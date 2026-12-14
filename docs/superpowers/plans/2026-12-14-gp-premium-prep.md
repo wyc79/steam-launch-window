@@ -15,7 +15,7 @@
 - GP limits (api-docs and `https://games-popularity.com/api/swagger/v1/swagger.json`, 2026-12-14): free key 100 requests a day; premium ($10) 3 a second and 200,000 a day. No batch endpoint: every per-game call takes one app ID. History pages hold up to 1,000 points, newest first; `cursor` is a timestamp and returns older points.
 - The cut landed 2026-10-25. Since then each run stops on a 429 at about 100, about 1 day in 5 is lost (a 429 on the first request, then `rate_limited_today` blocks the catch-up), and players (priority 0) took the whole budget, so no follower history came in after 2026-10-24.
 - Our numbers: 66,254 launches since 2024-03-15, followers pulled for 6,050. Paid launches run 600 to 1,240 a week. Points per game so far: followers mean 104, players mean 292.
-- User decisions: buy premium for one month, then drop back to free. In that month, pull every launch's followers up to today ("refresh"), plus players for every launch. Build and test first, then buy. `GP_DAILY_BUDGET` is already set to 95 (2026-12-14).
+- User decisions: buy premium for one month, then drop back to free. In that month, pull every launch's followers up to today ("refresh"), plus players for every launch. Build and test first, then buy. `GP_DAILY_BUDGET` is already set to 95 (2026-12-14). No ongoing subscription and no other source (none free has follower history): after the month the follower fit keeps a fixed launch range (Task 8), and free requests all go to followers for new paid launches (players share 0).
 
 ## Global Constraints
 
@@ -98,7 +98,7 @@ Rules:
 - Players: due for every launch since `backfill_since` aged `players_days` or more, never pulled, or retried as above. `since = midnight(launch - 1 day)` as today, `until = midnight(launch + players_until_days)`. Oldest launch first.
 - Refresh: with `refresh_before` set, a launched game (since `backfill_since`, aged 8+ days) whose followers `last_pulled` date is before `refresh_before` gets a priority 4 job with `since = last_observed_at`. Gave-up rows are refreshed too. Upcoming games pulled before `refresh_before` are due in job 2 whatever their 60-day clock says. A resuming game gets no refresh job.
 - Followers jobs 1, 2 and 3 are otherwise unchanged.
-- `main`: `players_slots = int(max(budget - used_today, 0) * policy.players_share)`; it runs `interleave(plan(...), players_slots)`. Add `--refresh-before` (ISO date, into `Policy`). Update the log line naming the priorities.
+- `main`: `players_slots = int(max(budget - used_today, 0) * policy.players_share)`; it runs `interleave(plan(...), players_slots)`. Add `--refresh-before` (ISO date, into `Policy`) and `--players-share` (float, default from env `GP_PLAYERS_SHARE`, else 0.25, into `Policy`). After the premium month it is set to 0, so free requests all go to followers. Update the log line naming the priorities.
 
 - [ ] **Step 1: Write the failing tests** (TODAY is 2026-10-20)
 
@@ -150,6 +150,8 @@ def test_interleave_puts_resumes_first():
     todo = cg.interleave(cg.plan([], [launched(1, "2026-09-01")], state, TODAY, POLICY), players_slots=5)
     assert (todo[0].kind, todo[0].appid, todo[0].cursor) == ("followers", 9, "2025-01-01T00:00:00Z")
 ```
+
+Also a `main --dry-run` test: with env `GP_PLAYERS_SHARE=0`, the logged or returned order puts every due players job after the post-launch followers jobs. Either expose the ordered list through a small helper that `main` calls, or check the log.
 
 Then update or remove the old tests that pinned the 35 to 60 day players window and "players before follower catch-up": `test_players_pull_once_after_35_days`, `test_players_never_pulled_are_caught_up_until_day_60`, `test_players_with_no_data_are_retried_inside_the_post_launch_window` (keep its meaning with 60 days), `test_players_come_before_follower_catch_up`, `test_priorities_are_ordered_and_each_game_appears_once_per_kind`.
 
@@ -322,8 +324,8 @@ Expected: PASS
 - `on`: `schedule` crons `"10 12 * * *"` (main) and `"10 16 * * *"` (retry; it only does work when the first run was cut by a first-request 429 or did not run), plus `workflow_dispatch`.
 - `if: github.event_name == 'workflow_dispatch' || vars.COLLECT_GP == 'on'`.
 - `concurrency`: `group: gp-dataset`, `cancel-in-progress: false`, `queue: max`.
-- `timeout-minutes: 120`. Steps: check out `main`, check out `data` into `_data`, set up Python 3.12 with pip cache, `pip install ".[hf]"`, then the pull and build-latest block copied from today's `collect-daily.yml`, without the two `--file gp/<kind>/$day.csv.gz` lines (part files need no merge). Run `exec python -m pipeline.collect_gp --data-dir _data --gp-dir _hf/gp --max-minutes "${GP_MAX_MINUTES:-100}" $build`, with env `GP_API_KEY`, `GP_DAILY_BUDGET`, `GP_INTERVAL`, `GP_MAX_MINUTES` from secrets and vars. Save step: `if: always()`, push with `--rebase` when `_hf/.hf_parent` exists.
-- Header comment: what it does, the switches (`COLLECT_GP`, `GP_DAILY_BUDGET` default 95, `GP_INTERVAL` default 1.2, `GP_MAX_MINUTES` default 100), and why the time is fixed (GP's quota seems to be a rolling 24 hours; the snapshot's length used to move the start).
+- `timeout-minutes: 120`. Steps: check out `main`, check out `data` into `_data`, set up Python 3.12 with pip cache, `pip install ".[hf]"`, then the pull and build-latest block copied from today's `collect-daily.yml`, without the two `--file gp/<kind>/$day.csv.gz` lines (part files need no merge). Run `exec python -m pipeline.collect_gp --data-dir _data --gp-dir _hf/gp --max-minutes "${GP_MAX_MINUTES:-100}" $build`, with env `GP_API_KEY`, `GP_DAILY_BUDGET`, `GP_INTERVAL`, `GP_MAX_MINUTES`, `GP_PLAYERS_SHARE` from secrets and vars. Save step: `if: always()`, push with `--rebase` when `_hf/.hf_parent` exists.
+- Header comment: what it does, the switches (`COLLECT_GP`, `GP_DAILY_BUDGET` default 95, `GP_INTERVAL` default 1.2, `GP_MAX_MINUTES` default 100, `GP_PLAYERS_SHARE` default 0.25), and why the time is fixed (GP's quota seems to be a rolling 24 hours; the snapshot's length used to move the start).
 
 - [ ] **Step 1: Write both files.**
 - [ ] **Step 2: Check they parse**
@@ -344,7 +346,7 @@ Expected: `ok`. Also `grep -n "GP_\|gp" .github/workflows/collect-daily.yml` sho
 - First run: if `$GP_ROOT/.hf_parent` is missing, `hf_sync pull --dest "$GP_ROOT" --require gp/state.csv --file gp/runs.csv --file gp/latest_followers.csv`.
 - Loop: refresh the data clone (`git -C "$DATA_DIR" fetch --depth 1 origin data && git -C "$DATA_DIR" reset --hard FETCH_HEAD`); run `collect_gp --data-dir "$DATA_DIR" --gp-dir "$GP_ROOT/gp" --budget "$GP_BUDGET" --gp-interval "$GP_INTERVAL" --max-minutes "$CHUNK_MINUTES" --checkpoint 2000 --refresh-before "$REFRESH_BEFORE"`; then `hf_sync push --rebase --src "$GP_ROOT"`. Read the last `stopped` in `$GP_ROOT/gp/runs.csv`: `done` exits 0; `time` loops at once; `budget` or `rate_limited` sleeps 1 hour; anything else sleeps 5 minutes. A failed push stops the script with a message (fix by hand, never overwrite).
 
-README section 6: before (premium bought; `COLLECT_GP` off so only one writer; `.env` on the Pi; clone the data branch); start (`systemd-run --user --unit=gp-bulk env REFRESH_BEFORE=YYYY-MM-DD scripts/server/run_gp_bulk.sh`); watch (`sudo journalctl _SYSTEMD_USER_UNIT=gp-bulk.service -f`); after (`COLLECT_GP` on, `GP_INTERVAL=0.4` and `GP_DAILY_BUDGET=20000` for the rest of the month); drop back (`GP_DAILY_BUDGET=95`, delete `GP_INTERVAL`). Table row: about 165,000 requests, about 18 h at 2.5 a second.
+README section 6: before (premium bought; `COLLECT_GP` off so only one writer; `.env` on the Pi; clone the data branch); start (`systemd-run --user --unit=gp-bulk env REFRESH_BEFORE=YYYY-MM-DD scripts/server/run_gp_bulk.sh`); watch (`sudo journalctl _SYSTEMD_USER_UNIT=gp-bulk.service -f`); after (`COLLECT_GP` on, `GP_INTERVAL=0.4` and `GP_DAILY_BUDGET=20000` for the rest of the month); drop back (`GP_DAILY_BUDGET=95`, `GP_PLAYERS_SHARE=0`, delete `GP_INTERVAL`, set `FOLLOWER_TO` as in Task 8). Table row: about 165,000 requests, about 18 h at 2.5 a second.
 
 `docs/endpoints.md` GP section: limits as of 2026-12-14, no batching, `cursor` seeking, the endpoints new since October (`/game/reviews`, `/game/price`, `/game/top-wishlist`, `/game/top-sellers`, `/game/latest`, `/apps-list`, `/top-wishlist`, `/top-sellers`, undocumented `/game/details`), the 1-in-5 lost days and the fix, and the spec URL. Drop the old "about 1,000 a day" lines.
 
@@ -354,6 +356,50 @@ README section 6: before (premium bought; `COLLECT_GP` off so only one writer; `
 - [ ] **Step 2: Write the docs.** Run `grep -n "—" scripts/server/README.md docs/endpoints.md docs/roadmap.md pipeline/collect_gp.py pipeline/gp.py pipeline/hf_sync.py`. Expected: no new hits.
 - [ ] **Step 3: Run the whole suite.** Expected: PASS.
 - [ ] **Step 4: Commit** `Pi bulk script and docs for the premium month`
+
+### Task 8: An end date for the follower fit's range
+
+After the premium month, free requests cover only about half of new launches. So the follower fit gets a fixed range, from `FOLLOWER_FROM` to the last launch the backfill covered, and stays complete.
+
+**Files:**
+- Modify: `analysis/model.py` (`FOLLOWER_TO`, `follower_fits`, the hype caveat in `CAVEATS` if it names the range)
+- Modify: `docs/methods.md`, `docs/methods.zh.md` (the follower bullet in the checks list)
+- Test: `tests/test_model.py`
+
+**Interfaces:**
+- `FOLLOWER_TO: date | None = None` next to `FOLLOWER_FROM`, with the comment `# last launch day of the one-time follower backfill; None: no end yet`. `follower_fits` keeps launches with `FOLLOWER_FROM <= launch_date <= FOLLOWER_TO` (no upper bound when None) and adds `"range_from"` and `"range_to"` (ISO strings, `range_to` None when open) to its output. Everything else in the output keeps its meaning, now within the range.
+- Setting the real date is a one-line follow-up after the premium month, not part of this PR.
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+def test_follower_fit_range_ends_at_follower_to(monkeypatch):
+    # a frame with launches before, inside and after the range, all with log_followers
+    monkeypatch.setattr(model, "FOLLOWER_TO", date(2026, 6, 30))
+    out = model.follower_fits(frame, free=False, competition=...)
+    assert out["range_to"] == "2026-06-30"
+    assert out["eligible"] == <count of launches from 2024-06-01 to 2026-06-30>
+    assert out["launches_to"] <= "2026-06-30"
+```
+
+Build `frame` with the helpers already in `tests/test_model.py`. With `FOLLOWER_TO` None, `range_to` is None and `eligible` counts every launch from `FOLLOWER_FROM`.
+
+- [ ] **Step 2: Run and see it fail**
+
+Run: `.venv/Scripts/python.exe -m pytest -q tests/test_model.py`
+
+- [ ] **Step 3: Implement.** Then change the last sentence of the follower bullet in `docs/methods.md` to:
+
+> This fit stays preliminary until 90% of launches in its range have a follower count. The range starts in June 2024. After the one-time follower backfill, it ends at the last launch the backfill covered, because later launches get follower counts only as the free limit allows.
+
+In `docs/methods.zh.md`, put a faithful translation in the same place, in the style of the sentences around it.
+
+- [ ] **Step 4: Run the whole suite and the site tests**
+
+Run: `.venv/Scripts/python.exe -m pytest -q` and, in `site/`, `npm test`
+Expected: PASS (the Methods page tests read `docs/methods*.md`)
+
+- [ ] **Step 5: Commit** `model: an end date for the follower fit's range`
 
 ---
 
