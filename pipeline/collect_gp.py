@@ -33,12 +33,19 @@ alone by jobs 0, 1 and 3 (job 4 still pulls it once).
 The run stops when the day's budget is used (requests already made today, from
 runs.csv, count too), at the first 429 that outlasts the retries (the daily ceiling;
 a pull it cuts short keeps its pages and is resumed; exit code 0), or after too many
-errors in a row. A run on a UTC day that already ended with a 429 does not start.
+errors in a row. A run on a UTC day that already ended with a 429 after at least one job does not start
+(a 429 on the first request does not block a later run). --max-minutes stops the run between
+jobs (never mid-pull) once it has lasted that long; the run ends as "time", exit code 0.
+--budget defaults to GP_DAILY_BUDGET or 95, --gp-interval to GP_INTERVAL or 1.2 seconds.
 
 Reads (under --data-dir): the newest upcoming snapshot and history/games.csv.
 Writes (under --gp-dir; the daily job syncs it with gp/ in the public Hugging Face dataset):
-  followers/YYYY-MM-DD.csv.gz  points fetched that UTC day: appid, followers, observed_at, fetched_at
-  players/YYYY-MM-DD.csv.gz    same, with players
+  followers/YYYY-MM-DDTHHMMSS-NNN.csv.gz  the points fetched since the last save: appid,
+                               followers, observed_at, fetched_at. The name is the run's start
+                               time (UTC) and a per-run counter from 001, so no save reads or
+                               rewrites an earlier file and runs never share a name. Old
+                               YYYY-MM-DD.csv.gz files stay; readers glob *.csv.gz and drop repeats
+  players/...                  same, with players
   latest_followers.csv         the newest follower point per game (by observed_at): appid,
                                followers, observed_at; updated with each run's points. When it
                                is missing, --build-latest builds it from every followers/*.csv.gz
@@ -62,6 +69,7 @@ from __future__ import annotations
 import collections
 import logging
 import os
+import time as _time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -78,6 +86,7 @@ RUN_FIELDS = ["date", "started_at", "requests", "jobs", "ok", "null", "not_in_da
 LATEST_FIELDS = ["appid", "followers", "observed_at"]
 LATEST_FILE = "latest_followers.csv"
 MAX_PAGES = 5
+time_monotonic = _time.monotonic
 
 log = logging.getLogger("collect_gp")
 
@@ -260,15 +269,19 @@ def save_state(gp_dir: Path, state: dict) -> None:
     storage.write_csv(gp_dir / "state.csv", [state[k] for k in sorted(state)], STATE_FIELDS)
 
 
-def _save_points(gp_dir: Path, day: str, points: dict[str, list[dict]]) -> None:
+def _save_points(gp_dir: Path, prefix: str, counters: dict[str, int], points: dict[str, list[dict]]) -> None:
+    """Write the points since the last save as a new part file, {kind}/{prefix}-{NNN}.csv.gz.
+    `counters` holds the last number used per kind. An earlier file is never read or rewritten
+    (a name already taken is skipped)."""
     for kind, rows in points.items():
         if not rows:
             continue
-        path = gp_dir / kind / f"{day}.csv.gz"
-        merged = {(r["appid"], r["observed_at"]): r for r in storage.read_csv(path)}
-        merged.update({(str(r["appid"]), r["observed_at"]): r for r in rows})
-        storage.write_csv(path, [merged[k] for k in sorted(merged, key=lambda k: (int(k[0]), k[1]))],
-                          ["appid", kind, "observed_at", "fetched_at"])
+        while True:
+            counters[kind] = counters.get(kind, 0) + 1
+            path = gp_dir / kind / f"{prefix}-{counters[kind]:03d}.csv.gz"
+            if not path.exists():
+                break
+        storage.write_csv(path, rows, ["appid", kind, "observed_at", "fetched_at"])
         if kind == "followers":
             update_latest(gp_dir, rows)
         rows.clear()
@@ -314,7 +327,10 @@ def used_today(gp_dir: Path, day: str) -> int:
 
 
 def rate_limited_today(gp_dir: Path, day: str) -> bool:
-    return any(r["date"] == day and r["stopped"] == "rate_limited" for r in storage.read_csv(gp_dir / "runs.csv"))
+    """A run that got a 429 after at least one finished job. A 429 on the first request says
+    little about the day, so it does not block a later run."""
+    return any(r["date"] == day and r["stopped"] == "rate_limited" and int(r.get("jobs") or 0) > 0
+               for r in storage.read_csv(gp_dir / "runs.csv"))
 
 
 def pulled_row(job: Job, old: dict, res: gp.History, stamp: str, now: datetime, policy: Policy) -> dict:
@@ -357,7 +373,8 @@ def failed_row(job: Job, old: dict, stamp: str) -> dict:
 
 def run(todo: list[Job], client, key: str, state: dict, gp_dir: Path, now: datetime, budget: int, *,
         policy: Policy = Policy(), checkpoint: int = 100, max_consecutive_errors: int = 10,
-        build_latest_file: bool = False) -> dict:
+        build_latest_file: bool = False,
+        max_minutes: float | None = None, clock=time_monotonic) -> dict:
     day = now.date().isoformat()
     allowed = budget - used_today(gp_dir, day)
     if rate_limited_today(gp_dir, day):
@@ -367,6 +384,8 @@ def run(todo: list[Job], client, key: str, state: dict, gp_dir: Path, now: datet
     stamp = now.replace(microsecond=0).isoformat()
     points: dict[str, list[dict]] = {k: [] for k in gp.KINDS}
     stats = collections.Counter()
+    prefix, counters = now.strftime("%Y-%m-%dT%H%M%S"), {}
+    began = clock()
     stopped, consecutive = "running", 0  # what a killed run leaves in runs.csv
     if not (gp_dir / LATEST_FILE).exists():
         if build_latest_file:
@@ -376,7 +395,7 @@ def run(todo: list[Job], client, key: str, state: dict, gp_dir: Path, now: datet
                         "file in place)", LATEST_FILE, gp_dir)
 
     def save():
-        _save_points(gp_dir, day, points)
+        _save_points(gp_dir, prefix, counters, points)
         save_state(gp_dir, state)
         # the run's row too, so a killed run still counts its requests toward today's budget
         row = {"date": day, "started_at": stamp, "requests": client.requests_made - start,
@@ -386,6 +405,9 @@ def run(todo: list[Job], client, key: str, state: dict, gp_dir: Path, now: datet
 
     try:
         for i, job in enumerate(todo):
+            if max_minutes is not None and clock() - began >= max_minutes * 60:
+                stopped = "time"
+                break
             left = allowed - (client.requests_made - start)
             if left <= 0:
                 stopped = "budget"
@@ -443,9 +465,13 @@ def main(argv=None) -> int:
     p = base_parser(__doc__)
     p.add_argument("--gp-dir", type=Path, default=Path("_gp"),
                    help="state and fetched points (synced with gp/ in the public dataset in CI)")
-    p.add_argument("--budget", type=int, default=int(os.environ.get("GP_DAILY_BUDGET") or 900),
+    p.add_argument("--budget", type=int, default=int(os.environ.get("GP_DAILY_BUDGET") or 95),
                    help="requests allowed per UTC day, including earlier runs that day")
-    p.add_argument("--gp-interval", type=float, default=1.2, help=f"seconds between requests to {gp.HOST}")
+    p.add_argument("--gp-interval", type=float, default=float(os.environ.get("GP_INTERVAL") or 1.2),
+                   help=f"seconds between requests to {gp.HOST} (GP_INTERVAL)")
+    p.add_argument("--max-minutes", type=float, default=None,
+                   help="stop between jobs once the run has lasted this long")
+    p.add_argument("--checkpoint", type=int, default=100, help="jobs between saves (each save writes a part file)")
     p.add_argument("--players-share", type=float, default=float(os.environ.get("GP_PLAYERS_SHARE") or 0.25),
                    help="share of the requests left today that players get before any followers job")
     p.add_argument("--refresh-before", type=date.fromisoformat, default=None,
@@ -482,10 +508,10 @@ def main(argv=None) -> int:
     # A single 429 can be passing (seen 2026-10-11), so the client retries twice before giving up.
     client = Client(host_intervals={gp.HOST: args.gp_interval}, host_max_retries={gp.HOST: 2})
     stats = run(todo, client, key, state, args.gp_dir, now, args.budget, policy=policy,
-                build_latest_file=args.build_latest)
+                build_latest_file=args.build_latest, max_minutes=args.max_minutes, checkpoint=args.checkpoint)
     # Hitting the daily ceiling is an expected stop (progress is saved, the rest waits for
     # tomorrow), not a failure; errors and interruptions still fail the step.
-    return 0 if stats["stopped"] in ("done", "budget", "rate_limited") else 1
+    return 0 if stats["stopped"] in ("done", "budget", "rate_limited", "time") else 1
 
 
 if __name__ == "__main__":

@@ -199,6 +199,10 @@ def job(appid, kind="followers", since=None, priority=2):
     return cg.Job(priority=priority, order=(), kind=kind, appid=appid, since=since)
 
 
+def read_points(gp_dir, kind):
+    return [r for f in sorted((gp_dir / kind).glob("*.csv.gz")) for r in storage.read_csv(f)]
+
+
 def run(tmp_path, client, todo, state=None, budget=900, **kw):
     return cg.run(todo, client, "KEY", state if state is not None else {}, tmp_path, NOW, budget, **kw)
 
@@ -208,7 +212,7 @@ def test_run_writes_points_state_and_a_run_row(tmp_path):
                      2: [page("followers")], 3: [HTTPStatusError(404, "u")]})
     state = {}
     stats = run(tmp_path, client, [job(1), job(2), job(3)], state)
-    rows = storage.read_csv(tmp_path / "followers" / "2026-10-20.csv.gz")
+    rows = sorted(read_points(tmp_path, "followers"), key=lambda r: r["observed_at"])  # parts keep fetch order
     assert [(r["appid"], r["followers"], r["observed_at"]) for r in rows] == [
         ("1", "11", "2026-10-19T10:00:00+00:00"), ("1", "12", "2026-10-20T10:00:00+00:00")]
     assert {k: v["status"] for k, v in state.items()} == {
@@ -239,7 +243,7 @@ def test_run_stops_on_rate_limit_and_keeps_what_it_got(tmp_path):
     state = {}
     stats = run(tmp_path, client, [job(1), job(2), job(3)], state)
     assert stats["stopped"] == "rate_limited" and set(state) == {("followers", 1)}
-    assert len(storage.read_csv(tmp_path / "followers" / "2026-10-20.csv.gz")) == 1
+    assert len(read_points(tmp_path, "followers")) == 1
 
 
 def test_run_skips_a_failing_game_and_leaves_it_due(tmp_path):
@@ -261,7 +265,7 @@ def test_incremental_pull_passes_since_and_keeps_the_old_observation_time(tmp_pa
     client = FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 12), ("2026-10-19T10:00:00", 11))]})
     state = pulled(1, "followers", "2026-10-19T19:00:00+00:00", observed="2026-10-19T10:00:00+00:00")
     run(tmp_path, client, [job(1, since=since)], state)
-    assert [r["followers"] for r in storage.read_csv(tmp_path / "followers" / "2026-10-20.csv.gz")] == ["12"]
+    assert [r["followers"] for r in read_points(tmp_path, "followers")] == ["12"]
     assert state[("followers", 1)]["points"] == "6"
 
 
@@ -273,17 +277,65 @@ def test_no_new_points_keeps_status_ok_but_stale_if_old(tmp_path):
     assert state[("followers", 1)]["status"] == "stale"
 
 
-def test_rerun_on_the_same_day_does_not_duplicate_points(tmp_path):
-    for _ in range(2):
-        client = FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 12))]})
-        run(tmp_path, client, [job(1)], {})
-    assert len(storage.read_csv(tmp_path / "followers" / "2026-10-20.csv.gz")) == 1
+def test_each_save_writes_its_own_part_file(tmp_path):
+    client = FakeGP({i: [page("followers", ("2026-10-20T10:00:00", i))] for i in (1, 2, 3)})
+    run(tmp_path, client, [job(1), job(2), job(3)], {}, checkpoint=2)
+    assert sorted(p.name for p in (tmp_path / "followers").glob("*.csv.gz")) == [
+        "2026-10-20T190000-001.csv.gz", "2026-10-20T190000-002.csv.gz"]
+    assert [r["appid"] for r in read_points(tmp_path, "followers")] == ["1", "2", "3"]
+
+
+def test_a_later_run_the_same_day_keeps_the_earlier_files(tmp_path):
+    run(tmp_path, FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 1))]}), [job(1)], {})
+    later = NOW + timedelta(hours=4)
+    cg.run([job(2)], FakeGP({2: [page("followers", ("2026-10-20T10:00:00", 2))]}), "KEY", {}, tmp_path, later, 900)
+    assert [r["appid"] for r in read_points(tmp_path, "followers")] == ["1", "2"]
+
+
+def test_a_run_never_overwrites_a_file_of_the_same_name(tmp_path):
+    for appid in (1, 2):
+        run(tmp_path, FakeGP({appid: [page("followers", ("2026-10-20T10:00:00", appid))]}), [job(appid)], {})
+    assert [r["appid"] for r in read_points(tmp_path, "followers")] == ["1", "2"]
+
+
+def test_run_stops_between_jobs_when_time_is_up(tmp_path):
+    client = FakeGP({i: [page("followers", ("2026-10-20T10:00:00", i))] for i in (1, 2)})
+    stats = run(tmp_path, client, [job(1), job(2)], {}, max_minutes=60, clock=lambda: client.requests_made * 3600)
+    assert stats["stopped"] == "time" and client.requests_made == 1
+    assert [r["appid"] for r in read_points(tmp_path, "followers")] == ["1"]
+
+
+def test_a_day_whose_only_429_came_on_the_first_request_may_run_again(tmp_path):
+    storage.write_csv(tmp_path / "runs.csv", [{"date": "2026-10-20", "started_at": "2026-10-20T02:00:00+00:00",
+                      "requests": 3, "jobs": 0, "stopped": "rate_limited"}], cg.RUN_FIELDS)
+    client = FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 1))]})
+    assert run(tmp_path, client, [job(1)], {}, budget=95)["stopped"] == "done"
+
+
+def test_main_settings_come_from_env_and_flags(tmp_path, monkeypatch):
+    monkeypatch.setenv("GP_API_KEY", "KEY")
+    monkeypatch.delenv("GP_DAILY_BUDGET", raising=False)
+    monkeypatch.setenv("GP_INTERVAL", "0.4")
+    seen, clients = {}, []
+    monkeypatch.setattr(cg, "Client", lambda **kw: clients.append(kw) or object())
+    monkeypatch.setattr(cg, "run", lambda todo, client, key, state, gp_dir, now, budget, **k:
+                        seen.update(k, budget=budget) or {"stopped": "time"})
+    data = tmp_path / "data"
+    storage.write_csv(data / "upcoming" / "snapshots" / "2026-10-20.csv.gz", [upcoming(1)],
+                      ["appid", "precision", "date_end", "wishlist_rank"])
+    args = ["--data-dir", str(data), "--gp-dir", str(tmp_path / "gp"), "--today", "2026-10-20"]
+    assert cg.main(args) == 0   # a stop on time is not a failure
+    assert seen["budget"] == 95 and seen["max_minutes"] is None and seen["checkpoint"] == 100
+    assert clients[-1]["host_intervals"] == {cg.gp.HOST: 0.4}
+    cg.main(args + ["--max-minutes", "55", "--checkpoint", "20", "--budget", "7", "--gp-interval", "0.5"])
+    assert (seen["budget"], seen["max_minutes"], seen["checkpoint"]) == (7, 55, 20)
+    assert clients[-1]["host_intervals"] == {cg.gp.HOST: 0.5}
 
 
 def test_players_go_to_their_own_file(tmp_path):
     client = FakeGP({1: [page("players", ("2026-10-20T10:00:00", 40))]})
     run(tmp_path, client, [job(1, kind="players")], {})
-    assert storage.read_csv(tmp_path / "players" / "2026-10-20.csv.gz")[0]["players"] == "40"
+    assert read_points(tmp_path, "players")[0]["players"] == "40"
 
 
 def test_load_state_round_trip(tmp_path):
@@ -396,7 +448,7 @@ def test_a_pull_cut_short_by_the_budget_is_kept_and_resumed(tmp_path):
     run(tmp_path, client, [job(1)], state, budget=900)
     row = state[("followers", 1)]
     assert (row["status"], row["resume_cursor"], row["resume_since"]) == ("partial", "2026-10-19T00:00:00", "")
-    assert len(storage.read_csv(tmp_path / "followers" / "2026-10-20.csv.gz")) == 1
+    assert len(read_points(tmp_path, "followers")) == 1
     # the next day it goes on from the cursor, not from the newest point
     nxt = [j for j in cg.plan([], [launched(1, "2025-06-01")], state, date(2026, 10, 21), POLICY)
            if j.kind == "followers"]
@@ -485,13 +537,13 @@ def test_zero_is_kept_as_a_value_and_missing_values_are_not_zero(tmp_path):
                          {"players": None, "added": "2026-10-20T09:00:00"},
                          {"players": 3, "added": "2026-10-20T08:00:00"}], "nextCursor": None}
     run(tmp_path, FakeGP({1: [reply]}), [job(1, kind="players")], {})
-    rows = storage.read_csv(tmp_path / "players" / "2026-10-20.csv.gz")
+    rows = sorted(read_points(tmp_path, "players"), key=lambda r: r["observed_at"])
     assert [(r["observed_at"][11:13], r["players"]) for r in rows] == [("08", "3"), ("10", "0")]
 
 
 def test_a_day_that_ended_rate_limited_does_not_start_again(tmp_path):
     storage.write_csv(tmp_path / "runs.csv", [{"date": "2026-10-20", "started_at": "x", "requests": 3,
-                                               "stopped": "rate_limited"}], cg.RUN_FIELDS)
+                                               "jobs": 2, "stopped": "rate_limited"}], cg.RUN_FIELDS)
     client = FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 1))]})
     stats = run(tmp_path, client, [job(1)])
     assert client.requests_made == 0 and stats["stopped"] == "budget"
@@ -542,7 +594,7 @@ def _collect_days(tmp_path, client, days, hist):
 def test_history_longer_than_five_pages_is_completed_over_several_runs(tmp_path):
     client = PagedGP(n=23, per_page=2)  # 12 pages
     state = _collect_days(tmp_path, client, 4, [launched(1, "2025-06-01")])
-    rows = [r for f in sorted((tmp_path / "followers").glob("*.csv.gz")) for r in storage.read_csv(f)]
+    rows = read_points(tmp_path, "followers")
     times = sorted(r["observed_at"][:19] for r in rows)
     assert times == sorted(client.times) and len(set(times)) == len(times)  # all of them, once each
     row = state[("followers", 1)]
@@ -554,7 +606,7 @@ def test_history_longer_than_five_pages_is_completed_over_several_runs(tmp_path)
 def test_interrupted_pagination_resumes_without_gaps_or_duplicates(tmp_path):
     client = PagedGP(n=15, per_page=2, fail_at=7)  # page 2 of the resume fails
     state = _collect_days(tmp_path, client, 5, [launched(1, "2025-06-01")])
-    rows = [r for f in sorted((tmp_path / "followers").glob("*.csv.gz")) for r in storage.read_csv(f)]
+    rows = read_points(tmp_path, "followers")
     times = sorted(r["observed_at"][:19] for r in rows)
     assert times == sorted(client.times) and len(set(times)) == len(times)
     assert state[("followers", 1)]["resume_cursor"] == "" and state[("followers", 1)]["points"] == "15"
@@ -598,7 +650,7 @@ def test_hitting_the_ceiling_mid_pull_keeps_its_pages_and_resumes_tomorrow(tmp_p
     stats = run(tmp_path, client, [job(1, kind="players"), job(2, kind="players")], state)
     assert stats["stopped"] == "rate_limited" and set(state) == {("players", 1)}  # game 2 not tried
     assert state[("players", 1)]["resume_cursor"] == "2026-09-01T00:00:00"
-    assert storage.read_csv(tmp_path / "players" / "2026-10-20.csv.gz")[0]["players"] == "50"
+    assert read_points(tmp_path, "players")[0]["players"] == "50"
     assert storage.read_csv(tmp_path / "runs.csv")[0]["stopped"] == "rate_limited"
     assert cg.rate_limited_today(tmp_path, "2026-10-20")
 
@@ -666,7 +718,7 @@ def test_latest_followers_is_not_started_without_the_flag(tmp_path, caplog):
     run(tmp_path, FakeGP({3: [page("followers", ("2026-10-20T10:00:00", 1))]}), [job(3)])
     assert not (tmp_path / cg.LATEST_FILE).exists()
     assert cg.LATEST_FILE in caplog.text
-    assert (tmp_path / "followers" / f"{NOW.date()}.csv.gz").exists()  # the points themselves are saved
+    assert list((tmp_path / "followers").glob(f"{NOW.date()}T*.csv.gz"))  # the points themselves are saved
 
 
 def test_latest_followers_breaks_ties_like_the_site_scan(tmp_path):
