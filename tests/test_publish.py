@@ -121,6 +121,37 @@ def test_gp_points_become_monthly_parquet_by_fetch_day(data, tmp_path):
     assert not (out / "gp").exists()  # the upload must never touch the daily job's gp/
 
 
+def test_gp_month_from_several_part_files_matches_one_combined_frame(tmp_path):
+    head = "appid,followers,observed_at,fetched_at\n"
+    texts = {
+        "2026-12-01.csv.gz": head + "10,1,2026-11-30T00:00:00+00:00,2026-12-01T01:00:00+00:00\n",
+        "2026-12-05T010000-000.csv.gz": head + "11,2,2026-12-04T00:00:00.5+00:00,2026-12-05T01:00:00+00:00\n",
+        "2026-12-05T020000-001.csv.gz": head + "12,,2026-12-04T00:00:00+00:00,2026-12-05T02:00:00+00:00\n"
+                                              "13,4,2026-12-04T00:00:00+00:00,2026-12-05T02:00:00+00:00\n",
+    }
+    for name, text in texts.items():
+        write_gz(tmp_path / "src" / name, text)
+    counts = pub.monthly(tmp_path / "src", tmp_path / "out", ["appid", "followers", "observed_at", "fetched_at"], day_column=None)
+    assert counts == {"2026-12": 4}
+    combined = pub.typed(pd.concat([pd.read_csv(gzip.open(tmp_path / "src" / n), dtype=str, keep_default_na=False,
+                                                na_values=[""]) for n in sorted(texts)], ignore_index=True))
+    got = pd.read_parquet(tmp_path / "out/2026-12.parquet")
+    assert list(got["appid"]) == [10, 11, 12, 13]
+    assert got.dtypes.astype(str).to_dict() == combined.dtypes.astype(str).to_dict()
+    pd.testing.assert_frame_equal(got, combined)
+
+
+def test_a_part_file_with_an_empty_value_column_keeps_the_month_types(tmp_path):
+    head = "appid,players,observed_at,fetched_at\n"
+    write_gz(tmp_path / "src/2026-12-05T010000-000.csv.gz", head + "10,40,2026-12-04T00:00:00+00:00,2026-12-05T01:00:00+00:00\n")
+    write_gz(tmp_path / "src/2026-12-05T020000-001.csv.gz", head + "11,,2026-12-04T00:00:00+00:00,2026-12-05T02:00:00+00:00\n"
+                                                                    "12,,2026-12-04T00:00:00+00:00,2026-12-05T02:00:00+00:00\n")
+    pub.monthly(tmp_path / "src", tmp_path / "out", ["appid", "players", "observed_at", "fetched_at"], day_column=None)
+    got = pd.read_parquet(tmp_path / "out/2026-12.parquet")
+    assert str(got["players"].dtype) == "Int64" and got["players"].tolist()[0] == 40 and got["players"].isna().sum() == 2
+    assert str(pq.read_schema(tmp_path / "out/2026-12.parquet").field("players").type) == "int64"
+
+
 def test_default_card_grants_no_data_license(data, tmp_path, monkeypatch):
     d, events = data
     out = tmp_path / "out"

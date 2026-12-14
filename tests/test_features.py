@@ -329,6 +329,21 @@ def test_load_followers_and_value_7_days_before_launch(tmp_path):
     assert F.load_followers(None) == {}
 
 
+def test_load_followers_from_part_files_keeps_the_newest_fetch_of_a_point(tmp_path):
+    fdir = tmp_path / "gp" / "followers"
+    fdir.mkdir(parents=True)
+    head = "appid,followers,observed_at,fetched_at\n"
+    for name, text in {
+        "2026-12-05T020000-001.csv.gz": head + "1,200,2026-12-04T00:00:00+00:00,2026-12-05T02:00:00+00:00\n",
+        "2026-12-05T010000-000.csv.gz": head + "1,100,2026-12-04T00:00:00+00:00,2026-12-05T01:00:00+00:00\n"
+                                              "1,50,2026-12-03T00:00:00.5+00:00,2026-12-05T01:00:00+00:00\n",
+    }.items():
+        with gzip.open(fdir / name, "wt", encoding="utf-8") as f:
+            f.write(text)
+    t, v = F.load_followers(tmp_path / "gp")[1]
+    assert list(v) == [50, 200] and t[0] < t[1]
+
+
 # --- other ------------------------------------------------------------------
 
 def test_publisher_reach_counts_earlier_launches(tmp_path):

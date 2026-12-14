@@ -385,11 +385,17 @@ def load_followers(gp_dir: Path | None) -> dict[int, tuple[np.ndarray, np.ndarra
     files = sorted((Path(gp_dir) / "followers").glob("*.csv.gz"))
     if not files:
         return {}
-    f = pd.concat([pd.read_csv(p, dtype={"followers": "Int64"}) for p in files], ignore_index=True)
-    f = f.dropna(subset=["followers"]).sort_values("fetched_at")
-    f = f.drop_duplicates(["appid", "observed_at"], keep="last")
-    observed = pd.to_datetime(f["observed_at"], utc=True, format="ISO8601")
-    f["t"] = (observed - pd.Timestamp(0, tz="UTC")) / pd.Timedelta(seconds=1)  # resolution differs by pandas version
+    cols = ["appid", "followers", "observed_at", "fetched_at"]
+    parts = []
+    for p in files:  # one file at a time: times become numbers before the frames are joined
+        d = pd.read_csv(p, usecols=cols, dtype={"followers": "Int64", "observed_at": str, "fetched_at": str})
+        d = d.dropna(subset=["followers"])
+        for c in ("observed_at", "fetched_at"):
+            when = pd.to_datetime(d[c], utc=True, format="ISO8601")
+            d[c] = (when - pd.Timestamp(0, tz="UTC")) / pd.Timedelta(seconds=1)  # resolution differs by pandas version
+        parts.append(d)
+    f = pd.concat(parts, ignore_index=True).sort_values("fetched_at", kind="stable")
+    f = f.drop_duplicates(["appid", "observed_at"], keep="last").rename(columns={"observed_at": "t"})
     f = f.sort_values(["appid", "t"])
     return {int(a): (g["t"].to_numpy(), g["followers"].to_numpy(dtype=float)) for a, g in f.groupby("appid")}
 

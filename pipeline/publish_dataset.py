@@ -107,20 +107,35 @@ def write(df: pd.DataFrame, path: Path) -> int:
 
 
 def monthly(src_dir: Path, out_dir: Path, columns: list[str], day_column: str | None = "snapshot_date") -> dict[str, int]:
-    """Combine YYYY-MM-DD.csv.gz files into YYYY-MM.parquet, with each file's day in
-    `day_column` (no such column when None)."""
+    """Combine YYYY-MM-DD*.csv.gz files into YYYY-MM.parquet, with each file's day in
+    `day_column` (no such column when None). One file is in memory at a time; the
+    month's schema comes from its first file."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     by_month: dict[str, list[Path]] = defaultdict(list)
     for f in sorted(src_dir.glob("*.csv.gz")):
         by_month[f.name[:7]].append(f)
     counts = {}
     for month, files in by_month.items():
-        parts = []
-        for f in files:
-            df = read(f, columns)
-            if day_column:
-                df.insert(0, day_column, pd.to_datetime(f.name[:10]).date())
-            parts.append(df)
-        counts[month] = write(pd.concat(parts, ignore_index=True), out_dir / f"{month}.parquet")
+        path = out_dir / f"{month}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        schema, rows = None, 0
+        try:
+            for f in files:
+                df = read(f, columns)
+                if day_column:
+                    df.insert(0, day_column, pd.to_datetime(f.name[:10]).date())
+                table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
+                if schema is None:
+                    schema = table.schema
+                    writer = pq.ParquetWriter(path, schema)
+                writer.write_table(table)
+                rows += len(df)
+        finally:
+            if schema is not None:
+                writer.close()
+        counts[month] = rows
     return counts
 
 
