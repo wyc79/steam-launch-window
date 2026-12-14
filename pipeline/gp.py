@@ -41,16 +41,25 @@ class History:
 
 
 def history(client: Client, kind: str, appid: int, key: str, *, since: datetime | None = None,
-            cursor: str | None = None, before: datetime | None = None, max_pages: int = 5) -> History:
+            cursor: str | None = None, before: datetime | None = None, until: datetime | None = None,
+            max_pages: int = 5) -> History:
     """Points for one game newer than `since` (all if None), paging back as needed.
 
     To resume a pull that stopped early, pass its `next_cursor` as `cursor` and
     its `oldest` as `before`: points at or after `before` are skipped, so a page
     boundary seen twice gives no duplicates.
+
+    `until` starts the pull at that time instead of the newest point. The cursor
+    returns points older than the given time; whether the point exactly at it is
+    included is not checked (the probe before buying checks it). A resume
+    `cursor` wins over `until`.
     """
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}")
     url = f"{BASE}/game/{kind}/{appid}"
+    resume = cursor
+    if not cursor and until is not None:
+        cursor = until.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     params = {"apiKey": key, **({"cursor": cursor} if cursor else {})}
     res = History(status="ok", oldest=before)
     while True:
@@ -87,7 +96,7 @@ def history(client: Client, kind: str, appid: int, key: str, *, since: datetime 
             res.complete, res.next_cursor = False, nxt
             break
         params = {"apiKey": key, "cursor": nxt}
-    if not res.points and since is None and cursor is None:
+    if not res.points and since is None and resume is None:
         res.status = "null"
     return res
 

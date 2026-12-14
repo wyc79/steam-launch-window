@@ -163,3 +163,20 @@ def test_a_429_on_a_later_page_keeps_the_pages_before_it():
 def test_a_429_on_the_first_page_is_raised():
     with pytest.raises(HTTPStatusError):
         gp.history(FakeClient(HTTPStatusError(429, "u")), "followers", 1, "KEY")
+
+
+def test_until_starts_the_pull_at_that_time():
+    client = FakeClient({"history": [{"players": 5, "added": "2024-10-01T10:00:00"}], "nextCursor": None})
+    gp.history(client, "players", 7, "K", until=utc(2024, 10, 2))
+    assert client.calls[0][1]["cursor"] == "2024-10-02T00:00:00Z"
+
+
+def test_a_resume_cursor_wins_over_until():
+    client = FakeClient({"history": [], "nextCursor": None})
+    gp.history(client, "players", 7, "K", cursor="2024-09-20T00:00:00.0000000Z", until=utc(2024, 10, 2))
+    assert client.calls[0][1]["cursor"] == "2024-09-20T00:00:00.0000000Z"
+
+
+def test_a_seek_with_no_points_is_null():
+    client = FakeClient({"history": [], "nextCursor": None})
+    assert gp.history(client, "followers", 7, "K", until=utc(2024, 10, 2)).status == "null"
