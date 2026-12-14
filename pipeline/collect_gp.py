@@ -25,8 +25,9 @@ and 4. With a share of 0 every request goes to followers first.
 Retries: a pull that brought no new points (a failed request, no data, 404, or
 nothing newer) is retried after 1, 2, 4, 8... days (at most 32): within 60 days of
 launch for jobs 0 and 1, failed requests only after that and for job 3, and failed
-requests early for job 2 (the rest wait for its 60-day refresh). After 5 such pulls
-in a row a game is left alone by jobs 0, 1 and 3 (job 4 still pulls it once).
+requests early for job 2 (the rest wait for its 60-day refresh). A --refresh-before
+pull waits the same way after a failure. After 5 such pulls in a row a game is left
+alone by jobs 0, 1 and 3 (job 4 still pulls it once).
 
 The run stops when the day's budget is used (requests already made today, from
 runs.csv, count too), at the first 429 that outlasts the retries (the daily ceiling;
@@ -48,8 +49,9 @@ failed or not), status (of the last attempt), last_observed_at (newest point eve
 fetched), points (fetched in total), tries (attempts in a row with no new points),
 resume_cursor / resume_before / resume_since (where an unfinished pull goes on).
 status is ok, null (no data), not_in_dataset (404), stale (newest point older than
-14 days), partial (stopped at the page cap; the rest is fetched by a resume job)
-or error (the request failed; earlier points and last_observed_at are kept).
+14 days; never for a seek like the players pull, which ends at day 31), partial
+(stopped at the page cap; the rest is fetched by a resume job) or error (the
+request failed; earlier points and last_observed_at are kept).
 Rows written before tries and last_tried existed count as 0 tries if ok, else 1.
 observed_at is Games Popularity's own time for the point, fetched_at is ours.
 """
@@ -164,9 +166,12 @@ def plan(snapshot: list[dict], history: list[dict], state: dict, today: date, po
     def retry(row):
         return retry_due(row, today, policy) and not gave_up(row, policy)
 
-    def before_refresh(row):
+    def refresh_due(row):
+        # pulled before --refresh-before; after a failure it waits like other retries
+        # (a game the other jobs gave up on still gets this one)
         pulled_at = _ts(row.get("last_pulled"))
-        return policy.refresh_before is not None and (pulled_at is None or pulled_at.date() < policy.refresh_before)
+        return (policy.refresh_before is not None and (pulled_at is None or pulled_at.date() < policy.refresh_before)
+                and retry_due(row, today, policy))
 
     # Unfinished pulls go on first; other jobs for that game wait until the gap is closed
     # (or the resume gives up, which leaves resume_cursor on record as a known gap).
@@ -204,7 +209,7 @@ def plan(snapshot: list[dict], history: list[dict], state: dict, today: date, po
                 and (followers is None or (followers["status"] == "error" and retry(followers)))):
             add(Job(3, (_backfill_group(row), -launch.toordinal(), appid), "followers", appid, since))
         if (followers and launch >= policy.backfill_since and age >= policy.post_launch_days
-                and ("followers", appid) not in resuming and before_refresh(followers)):
+                and ("followers", appid) not in resuming and refresh_due(followers)):
             add(Job(4, (_backfill_group(row), -launch.toordinal(), appid), "followers", appid, since))
 
     stale_before = (today - timedelta(days=policy.stale_page_days)).isoformat()
@@ -223,7 +228,7 @@ def plan(snapshot: list[dict], history: list[dict], state: dict, today: date, po
                 if not retry_due(followers, today, policy):
                     continue
             elif ((today - _ts(followers["last_pulled"]).date()).days < policy.refresh_days
-                  and not before_refresh(followers)):
+                  and not refresh_due(followers)):
                 continue
         rank = int(row["wishlist_rank"]) if row.get("wishlist_rank") else 10**9
         order = (0 if followers is None else 1, row.get("date_end") or "9999", rank, appid)
@@ -317,8 +322,8 @@ def pulled_row(job: Job, old: dict, res: gp.History, stamp: str, now: datetime, 
     if status == "ok":
         if not res.complete:
             status = "partial"
-        elif newest is not None and newest < now - timedelta(days=policy.stale_days):
-            status = "stale"
+        elif job.until is None and newest is not None and newest < now - timedelta(days=policy.stale_days):
+            status = "stale"  # GP stopped updating; a seek ends in the past by design
     row = {
         "appid": str(job.appid), "kind": job.kind, "last_pulled": stamp, "last_tried": stamp, "status": status,
         "last_observed_at": newest.isoformat() if newest else "",
@@ -441,7 +446,7 @@ def main(argv=None) -> int:
                    help="share of the requests left today that players get before post-launch followers")
     p.add_argument("--refresh-before", type=date.fromisoformat, default=None,
                    help="pull followers once more for launched and upcoming games last pulled before this "
-                        "date (YYYY-MM-DD)")
+                        "date (YYYY-MM-DD); the day the refresh starts; not later than today")
     p.add_argument("--dry-run", action="store_true", help="print the plan and exit")
     p.add_argument("--build-latest", action="store_true",
                    help=f"build a missing {LATEST_FILE} from followers/*.csv.gz; only with every day's file here")
@@ -450,6 +455,9 @@ def main(argv=None) -> int:
     now = datetime.now(timezone.utc)
     if args.today:
         now = datetime.combine(args.today, time(19), tzinfo=timezone.utc)
+    if args.refresh_before and args.refresh_before > now.date():
+        # a later date would pull every game again on each run, not once
+        raise SystemExit(f"--refresh-before {args.refresh_before} is later than today ({now.date()})")
 
     snapshot = storage.read_csv(latest_snapshot_path(args.data_dir))
     history = storage.read_csv(args.data_dir / "history" / "games.csv")

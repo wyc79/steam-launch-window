@@ -92,6 +92,24 @@ def test_refresh_pulls_games_the_other_jobs_gave_up_on():
     assert [(j.priority, j.kind) for j in got if j.kind == "followers"] == [(4, "followers")]
 
 
+def test_a_failed_refresh_waits_like_other_failures():
+    policy = cg.Policy(refresh_before=TODAY)
+    # 1: launched, launch week in, so only job 4 applies; its refresh failed today
+    failed = {"appid": "1", "kind": "followers", "status": "error", "tries": "1", "points": "50",
+              "last_pulled": "2026-10-01T19:00:00+00:00", "last_tried": "2026-10-20T19:00:00+00:00",
+              "last_observed_at": "2026-10-01T08:00:00+00:00"}
+    # 2: upcoming, its last two pulls brought nothing, the last one yesterday
+    nodata = {**failed, "appid": "2", "status": "null", "tries": "2", "last_pulled": "2026-10-19T19:00:00+00:00",
+              "last_tried": "2026-10-19T19:00:00+00:00"}
+    state = {("followers", 1): failed, ("followers", 2): nodata}
+
+    def due(today):
+        return [(j.priority, j.appid) for j in cg.plan([upcoming(2)], [launched(1, "2026-09-20")], state, today, policy)
+                if j.kind == "followers"]
+    assert due(TODAY) == []
+    assert due(date(2026, 10, 21)) == [(2, 2), (4, 1)]
+
+
 def test_interleave_gives_players_their_share_then_followers():
     todo = cg.plan([], [launched(i, "2026-09-01") for i in (1, 2, 3)], {}, TODAY, POLICY)
     order = [(j.kind, j.appid) for j in cg.interleave(todo, players_slots=1)]
@@ -301,6 +319,26 @@ def test_a_players_pull_starts_at_its_seek_point(tmp_path):
     todo = [j for j in cg.plan([], [launched(1, "2026-09-18")], {}, TODAY, POLICY) if j.kind == "players"]
     run(tmp_path, client, todo, {})
     assert client.calls[0][1]["cursor"] == "2026-10-19T00:00:00Z"
+
+
+def test_a_seek_that_ends_long_ago_is_not_stale(tmp_path):
+    # stale means GP stopped updating; a players seek ends at launch + 31 days by design
+    todo = [j for j in cg.plan([], [launched(1, "2025-01-10")], {}, TODAY, POLICY) if j.kind == "players"]
+    reply = page("players", ("2025-02-09T23:00:00", 40), ("2025-01-10T00:00:00", 7))
+    state = {}
+    run(tmp_path, FakeGP({1: [reply]}), todo, state)
+    assert state[("players", 1)]["status"] == "ok"
+
+
+def test_main_refuses_a_refresh_date_after_the_run_day(tmp_path, monkeypatch):
+    monkeypatch.delenv("GP_API_KEY", raising=False)
+    data = tmp_path / "data"
+    storage.write_csv(data / "upcoming" / "snapshots" / "2026-10-20.csv.gz", [upcoming(1)],
+                      ["appid", "precision", "date_end", "wishlist_rank"])
+    args = ["--data-dir", str(data), "--gp-dir", str(tmp_path / "gp"), "--today", "2026-10-20", "--dry-run"]
+    with pytest.raises(SystemExit, match="refresh-before"):
+        cg.main(args + ["--refresh-before", "2026-10-21"])
+    assert cg.main(args + ["--refresh-before", "2026-10-20"]) == 0
 
 
 def test_main_puts_players_after_post_launch_followers_when_their_share_is_0(tmp_path, monkeypatch):
