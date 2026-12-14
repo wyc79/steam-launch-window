@@ -37,6 +37,12 @@ def test_post_launch_followers_pull_after_8_days():
     assert jobs(history=[launched(1, "2026-10-12")]) == [(1, "followers", 1)]  # day 8
 
 
+def test_post_launch_followers_put_paid_launches_first():
+    hist = [launched(1, "2026-09-01", free=1), launched(2, "2026-09-10"),
+            launched(3, "2026-08-30", launch_type="ea_exit")]   # paid, but counted like the backfill: not paid
+    assert [a for p, _, a in jobs(history=hist) if p == 1] == [2, 3, 1]   # then oldest launch first
+
+
 def test_post_launch_pull_happens_once_and_catches_up_for_60_days():
     done = pulled(1, "followers", "2026-10-20T19:00:00+00:00")
     assert jobs(history=[launched(1, "2026-10-12")], state=done) == []
@@ -111,10 +117,13 @@ def test_a_failed_refresh_waits_like_other_failures():
 
 
 def test_interleave_gives_players_their_share_then_followers():
-    todo = cg.plan([], [launched(i, "2026-09-01") for i in (1, 2, 3)], {}, TODAY, POLICY)
-    order = [(j.kind, j.appid) for j in cg.interleave(todo, players_slots=1)]
-    assert order == [("players", 1), ("followers", 1), ("followers", 2), ("followers", 3), ("players", 2), ("players", 3)]
-    assert [j.kind for j in cg.interleave(todo, players_slots=0)][:3] == ["followers"] * 3
+    hist = [launched(1, "2026-09-01"), launched(2, "2026-09-01"), launched(4, "2025-06-01"), launched(5, "2025-06-01")]
+    state = {**pulled(5, "followers", "2026-01-05T19:00:00+00:00"), **pulled(5, "players", "2025-07-10T19:00:00+00:00")}
+    todo = cg.plan([upcoming(9)], hist, state, TODAY, cg.Policy(refresh_before=TODAY))
+    order = [(j.priority, j.kind, j.appid) for j in cg.interleave(todo, players_slots=1)]
+    assert order == [(0, "players", 4), (1, "followers", 1), (1, "followers", 2), (2, "followers", 9),
+                     (3, "followers", 4), (4, "followers", 5), (0, "players", 1), (0, "players", 2)]
+    assert [j.kind for j in cg.interleave(todo, players_slots=0)] == ["followers"] * 5 + ["players"] * 3
 
 
 def test_interleave_puts_resumes_first():
@@ -341,7 +350,7 @@ def test_main_refuses_a_refresh_date_after_the_run_day(tmp_path, monkeypatch):
     assert cg.main(args + ["--refresh-before", "2026-10-20"]) == 0
 
 
-def test_main_puts_players_after_post_launch_followers_when_their_share_is_0(tmp_path, monkeypatch):
+def test_main_puts_players_after_every_followers_job_when_their_share_is_0(tmp_path, monkeypatch):
     monkeypatch.delenv("GP_API_KEY", raising=False)
     monkeypatch.setenv("GP_PLAYERS_SHARE", "0")
     data = tmp_path / "data"
@@ -359,7 +368,7 @@ def test_main_puts_players_after_post_launch_followers_when_their_share_is_0(tmp
 
     monkeypatch.setattr(cg, "interleave", spy)
     args = ["--data-dir", str(data), "--gp-dir", str(tmp_path / "gp"), "--today", "2026-10-20", "--dry-run"]
-    players_last = [(1, "followers"), (1, "followers"), (0, "players"), (0, "players"), (2, "followers")]
+    players_last = [(1, "followers"), (1, "followers"), (2, "followers"), (0, "players"), (0, "players")]
     assert cg.main(args + ["--budget", "100"]) == 0
     assert orders[-1] == players_last
     cg.main(args + ["--budget", "4", "--players-share", "0.5"])    # the flag wins over the env: 2 slots

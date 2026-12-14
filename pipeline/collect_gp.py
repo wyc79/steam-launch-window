@@ -6,7 +6,8 @@ is pulled only decides how fresh its newest value is. Jobs, most urgent first:
      the pull starts at day 31 and goes back to the day before launch (hourly counts
      for the first month, one page, so one request at any age); oldest launch first
   1. followers, about 8 days after launch (whole pre-launch series plus launch week);
-     missed ones are caught up for 60 days, then by the backfill
+     missed ones are caught up for 60 days, then by the backfill; paid launches
+     first (free ones and early access exits after), then oldest launch first
   2. followers for every upcoming game with a date or a wishlist rank, every 60 days
   3. backfill: followers for games launched since 2024-03-15 (and more than 60 days
      ago; newer ones get job 1) that were never pulled;
@@ -19,8 +20,8 @@ Before all of these, a pull that stopped at the page cap (or the budget) is resu
 from where it stopped, so a long history is fetched over several runs without gaps.
 
 Budget share: players get the first --players-share (GP_PLAYERS_SHARE, default 0.25)
-of the requests left today, then job 1 runs, then the other players, then jobs 2, 3
-and 4. With a share of 0 every request goes to followers first.
+of the requests left today, then every followers job runs (jobs 1 to 4), then the
+other players. With a share of 0, every followers job runs before any players job.
 
 Retries: a pull that brought no new points (a failed request, no data, 404, or
 nothing newer) is retried after 1, 2, 4, 8... days (at most 32): within 60 days of
@@ -87,7 +88,7 @@ class Policy:
     post_launch_window: int = 60
     players_days: int = 32         # players are due from this age
     players_until_days: int = 31   # and the pull starts here: one page of hourly points
-    players_share: float = 0.25    # of the requests left today, for players before job 1
+    players_share: float = 0.25    # of the requests left today, for players before any followers job
     refresh_before: date | None = None  # followers pulled before this date are pulled once more
     refresh_days: int = 60
     stale_page_days: int = 30      # upcoming dates this far past are stale store pages, not tracked
@@ -144,9 +145,13 @@ def _midnight(d: date) -> datetime:
     return datetime.combine(d, time(0), tzinfo=timezone.utc)
 
 
+def _paid(row: dict) -> bool:
+    return row.get("is_free") == "0" and row.get("launch_type") != "ea_exit"
+
+
 def _backfill_group(row: dict) -> int:
     reviews = int(row.get("reviews_total_now") or 0)
-    paid = row.get("is_free") == "0" and row.get("launch_type") != "ea_exit"
+    paid = _paid(row)
     if paid and reviews >= 10:
         return 0
     if paid and reviews >= 1:
@@ -196,7 +201,7 @@ def plan(snapshot: list[dict], history: list[dict], state: dict, today: date, po
             tried = _last_tried(followers) if followers else None
             first_try = tried is None or tried.date() < launch + timedelta(days=policy.post_launch_days - 1)
             if not seen_week and (first_try or retry(followers)):
-                add(Job(1, (launch.toordinal(), appid), "followers", appid, since))
+                add(Job(1, (0 if _paid(row) else 1, launch.toordinal(), appid), "followers", appid, since))
         # never pulled, or nothing came back last time (after day 60, only a failed request);
         # oldest launch first
         if (("players", appid) not in resuming and launch >= policy.backfill_since and age >= policy.players_days
@@ -238,12 +243,11 @@ def plan(snapshot: list[dict], history: list[dict], state: dict, today: date, po
 
 def interleave(jobs: list[Job], players_slots: int) -> list[Job]:
     """The run order for `plan`'s jobs: resumes, then the first `players_slots` players
-    jobs, then post-launch followers, then the other players, then the rest."""
+    jobs, then every followers job (jobs 1 to 4, in plan order), then the other players."""
     resumes = [j for j in jobs if j.cursor]
     players = [j for j in jobs if j.kind == "players" and not j.cursor]
-    launch_week = [j for j in jobs if j.priority == 1]
-    rest = [j for j in jobs if not j.cursor and j.kind != "players" and j.priority != 1]
-    return resumes + players[:players_slots] + launch_week + players[players_slots:] + rest
+    followers = [j for j in jobs if j.kind == "followers" and not j.cursor]
+    return resumes + players[:players_slots] + followers + players[players_slots:]
 
 
 # -- state and output files ----------------------------------------------------
@@ -443,7 +447,7 @@ def main(argv=None) -> int:
                    help="requests allowed per UTC day, including earlier runs that day")
     p.add_argument("--gp-interval", type=float, default=1.2, help=f"seconds between requests to {gp.HOST}")
     p.add_argument("--players-share", type=float, default=float(os.environ.get("GP_PLAYERS_SHARE") or 0.25),
-                   help="share of the requests left today that players get before post-launch followers")
+                   help="share of the requests left today that players get before any followers job")
     p.add_argument("--refresh-before", type=date.fromisoformat, default=None,
                    help="pull followers once more for launched and upcoming games last pulled before this "
                         "date (YYYY-MM-DD); the day the refresh starts; not later than today")
