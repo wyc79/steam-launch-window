@@ -15,6 +15,7 @@ class FakeApi:
         self.broken = None
         self.listing_error = None
         self.commits = []
+        self.blobs = {}  # revision -> {path: blob_id}, for get_paths_info
 
     def repo_info(self, repo_id, repo_type=None):
         return SimpleNamespace(sha=self.sha)
@@ -39,6 +40,11 @@ class FakeApi:
     def create_commit(self, repo_id, operations, *, commit_message, repo_type=None, parent_commit=None):
         self.commits.append({"paths": sorted(op.path_in_repo for op in operations),
                              "message": commit_message, "parent": parent_commit})
+        return SimpleNamespace(oid=f"new{len(self.commits)}")
+
+    def get_paths_info(self, repo_id, paths, *, revision=None, repo_type=None):
+        at = self.blobs.get(revision, {})
+        return [SimpleNamespace(path=p, blob_id=at[p]) for p in paths if p in at]
 
 
 def test_pull_copies_files_that_exist_and_records_the_revision(tmp_path):
@@ -62,6 +68,86 @@ def test_push_commits_every_file_but_dotfiles_and_tmp_with_the_parent(tmp_path):
     hf_sync.push(api, "me/data", src, "gp 2026-10-20")
     assert api.commits == [{"paths": ["followers/2026-10-20.csv.gz", "state.csv"],
                             "message": "gp 2026-10-20", "parent": "abc123"}]
+
+
+def _two_files(tmp_path, parent="abc123"):
+    src = tmp_path / "hf"
+    (src / "gp").mkdir(parents=True)
+    (src / "gp/state.csv").write_text("s")
+    (src / "gp/runs.csv").write_text("r")
+    (src / hf_sync.PARENT_FILE).write_text(parent)
+    return src
+
+
+def test_push_records_the_new_commit_as_the_parent(tmp_path):
+    src = _two_files(tmp_path)
+    api = FakeApi(tmp_path, {})
+    assert hf_sync.push(api, "me/data", src, "one") == "new1"
+    assert (src / hf_sync.PARENT_FILE).read_text() == "new1"
+    hf_sync.push(api, "me/data", src, "two")
+    assert [c["parent"] for c in api.commits] == ["abc123", "new1"]
+
+
+def test_rebase_moves_onto_the_head_when_our_files_are_untouched(tmp_path):
+    src = _two_files(tmp_path)
+    api = FakeApi(tmp_path, {}, sha="def456")
+    api.blobs = {"abc123": {"gp/state.csv": "b1", "gp/runs.csv": "b2"},
+                 "def456": {"gp/state.csv": "b1", "gp/runs.csv": "b2",
+                            "gp_parquet/followers/2026-12.parquet": "p1"}}
+    hf_sync.push(api, "me/data", src, "msg", rebase=True)
+    assert api.commits[0]["parent"] == "def456"
+    assert (src / hf_sync.PARENT_FILE).read_text() == "new1"
+
+
+def test_rebase_treats_a_file_missing_on_both_sides_as_untouched(tmp_path):
+    src = _two_files(tmp_path)
+    api = FakeApi(tmp_path, {}, sha="def456")
+    api.blobs = {"abc123": {}, "def456": {"card.md": "c"}}
+    hf_sync.push(api, "me/data", src, "msg", rebase=True)
+    assert api.commits[0]["parent"] == "def456"
+
+
+def test_rebase_refuses_when_one_of_our_files_changed(tmp_path):
+    src = _two_files(tmp_path)
+    api = FakeApi(tmp_path, {}, sha="def456")
+    api.blobs = {"abc123": {"gp/state.csv": "b1", "gp/runs.csv": "b2"},
+                 "def456": {"gp/state.csv": "other", "gp/runs.csv": "b2"}}
+    with pytest.raises(SystemExit, match="gp/state.csv") as e:
+        hf_sync.push(api, "me/data", src, "msg", rebase=True)
+    assert "gp/runs.csv" not in str(e.value) and "pull" in str(e.value)
+    assert api.commits == []
+    assert (src / hf_sync.PARENT_FILE).read_text() == "abc123"
+
+
+def test_rebase_refuses_when_one_of_our_files_was_added_on_the_hub(tmp_path):
+    src = _two_files(tmp_path)
+    api = FakeApi(tmp_path, {}, sha="def456")
+    api.blobs = {"abc123": {}, "def456": {"gp/runs.csv": "new"}}
+    with pytest.raises(SystemExit, match="gp/runs.csv"):
+        hf_sync.push(api, "me/data", src, "msg", rebase=True)
+    assert api.commits == []
+
+
+def test_rebase_with_the_head_equal_to_the_parent_commits_on_it(tmp_path):
+    src = _two_files(tmp_path)
+    api = FakeApi(tmp_path, {})
+    hf_sync.push(api, "me/data", src, "msg", rebase=True)
+    assert api.commits[0]["parent"] == "abc123"
+
+
+def test_push_without_rebase_still_uses_the_pulled_parent(tmp_path):
+    src = _two_files(tmp_path)
+    api = FakeApi(tmp_path, {}, sha="def456")
+    hf_sync.push(api, "me/data", src, "msg")
+    assert api.commits[0]["parent"] == "abc123"
+
+
+def test_cli_push_passes_rebase(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "t")
+    seen = {}
+    monkeypatch.setattr(hf_sync, "push", lambda api, repo, src, message, rebase=False: seen.update(rebase=rebase))
+    hf_sync.main(["push", "--repo", "me/data", "--src", str(tmp_path), "--message", "m", "--rebase"])
+    assert seen == {"rebase": True}
 
 
 def test_push_with_nothing_to_send_makes_no_commit(tmp_path):

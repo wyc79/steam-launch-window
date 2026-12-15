@@ -10,7 +10,11 @@ missing --require one stops it) from the current revision and writes that
 revision to .hf_parent. push commits every file under the folder except
 dotfiles and .tmp files, with .hf_parent as the parent commit, so a write made by someone else
 in between makes the push fail instead of being overwritten. push refuses to run
-without .hf_parent. pull refuses a folder that already has files. Unchanged
+without .hf_parent, and writes the new commit to .hf_parent, so a long job can
+push again and again. push --rebase lets the push move onto a newer hub head
+when none of the files it sends changed there since .hf_parent (another job
+may have committed other paths); if one did, it stops and says to pull again.
+pull refuses a folder that already has files. Unchanged
 files are left out of the commit by huggingface_hub.
 fetch downloads every file matching a pattern (at --revision, default the
 current one) into a folder, keeping files already there; it fails when nothing
@@ -82,7 +86,14 @@ def fetch(api, repo_id: str, pattern: str, dest: Path, revision: str | None = No
     return names
 
 
-def push(api, repo_id: str, src: Path, message: str) -> None:
+def _blobs(api, repo_id: str, paths: list[str], revision: str) -> dict[str, str | None]:
+    found = {i.path: getattr(i, "blob_id", None)
+             for i in api.get_paths_info(repo_id, paths, revision=revision, repo_type=REPO_TYPE)}
+    return {p: found.get(p) for p in paths}  # a missing file counts as None
+
+
+def push(api, repo_id: str, src: Path, message: str, rebase: bool = False) -> str | None:
+    """Commit the folder; return the new commit id (None when there is nothing to push)."""
     from huggingface_hub import CommitOperationAdd
 
     files = sorted(p for p in src.rglob("*")  # .tmp: left by a write killed before its rename
@@ -90,13 +101,25 @@ def push(api, repo_id: str, src: Path, message: str) -> None:
                    and not any(part.startswith(".") for part in p.relative_to(src).parts))
     if not files:
         log.info("nothing to push")
-        return
+        return None
     if not (src / PARENT_FILE).exists():
         raise SystemExit(f"no {PARENT_FILE} in {src}: run pull first, so the push cannot overwrite newer data")
     parent = (src / PARENT_FILE).read_text().strip()
     ops = [CommitOperationAdd(path_in_repo=p.relative_to(src).as_posix(), path_or_fileobj=str(p)) for p in files]
-    api.create_commit(repo_id, ops, commit_message=message, repo_type=REPO_TYPE, parent_commit=parent)
+    if rebase:
+        head = api.repo_info(repo_id, repo_type=REPO_TYPE).sha
+        if head != parent:
+            paths = [op.path_in_repo for op in ops]
+            old, new = _blobs(api, repo_id, paths, parent), _blobs(api, repo_id, paths, head)
+            changed = [p for p in paths if old[p] != new[p]]
+            if changed:
+                raise SystemExit(f"{', '.join(changed)} changed in {repo_id} since {parent[:8]}: pull again")
+            log.info("hub head moved to %s, none of our files changed", head[:8])
+            parent = head
+    info = api.create_commit(repo_id, ops, commit_message=message, repo_type=REPO_TYPE, parent_commit=parent)
+    (src / PARENT_FILE).write_text(info.oid)
     log.info("pushed %d files to %s", len(files), repo_id)
+    return info.oid
 
 
 def main(argv=None) -> int:
@@ -111,6 +134,8 @@ def main(argv=None) -> int:
     ps.add_argument("--repo", required=True)
     ps.add_argument("--src", type=Path, required=True)
     ps.add_argument("--message", required=True)
+    ps.add_argument("--rebase", action="store_true",
+                    help="move onto a newer hub head when none of the pushed files changed there")
     fe = sub.add_parser("fetch")
     fe.add_argument("--repo", required=True)
     fe.add_argument("--dest", type=Path, required=True)
@@ -130,7 +155,7 @@ def main(argv=None) -> int:
     elif args.cmd == "fetch":
         fetch(api, args.repo, args.glob, args.dest, args.revision, args.allow_none)
     else:
-        push(api, args.repo, args.src, args.message)
+        push(api, args.repo, args.src, args.message, args.rebase)
     return 0
 
 
