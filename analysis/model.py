@@ -46,6 +46,7 @@ SMALL_REACH = 2         # launched from F.REACH_FULL_FROM (earlier, publisher re
 MIN_FIT = 100           # fewer games: a model is not fitted
 MIN_WEEKS = 20          # fewer launch weeks: no clustering, and the result is marked preliminary
 FOLLOWER_FROM = date(2024, 6, 1)  # follower history starts 2024-03-15
+FOLLOWER_TO: date | None = None  # last launch day of the one-time follower backfill; None: no end yet
 HEADLINE_COVERAGE = 0.9  # the follower-controlled fit leads once this share of eligible launches have followers
 HEADLINE_WEEKS = 52
 MAX_ZERO_SHARE = 0.8     # a group where more launches than this have no reviews is marked unreliable
@@ -813,12 +814,15 @@ def holiday_note(g: dict, h: dict) -> str:
 
 def follower_fits(s: pd.DataFrame, free: bool, competition: str) -> dict:
     """The model with and without the follower control, on launches from FOLLOWER_FROM
-    that have a follower count 7 days before launch. It becomes the headline once
+    to FOLLOWER_TO (no end while it is None) that have a follower count 7 days before launch. It becomes the headline once
     HEADLINE_COVERAGE of those launches have one, over at least HEADLINE_WEEKS weeks:
     until the backfill is done, which games have followers depends on their reviews."""
     eligible = s[s["launch_date"] >= FOLLOWER_FROM]
+    if FOLLOWER_TO is not None:
+        eligible = eligible[eligible["launch_date"] <= FOLLOWER_TO]
     f = eligible[eligible["log_followers"].notna()]
-    out = {"eligible": int(len(eligible)), "games": int(len(f)), "weeks": int(f["week"].nunique()),
+    out = {"range_from": FOLLOWER_FROM.isoformat(), "range_to": FOLLOWER_TO.isoformat() if FOLLOWER_TO else None,
+           "eligible": int(len(eligible)), "games": int(len(f)), "weeks": int(f["week"].nunique()),
            "coverage": round(len(f) / len(eligible), 4) if len(eligible) else 0.0,
            "launches_from": min(f["launch_date"]).isoformat() if len(f) else None,
            "launches_to": max(f["launch_date"]).isoformat() if len(f) else None}

@@ -358,7 +358,10 @@ general advice.
   currently cover 625 launches, including 555 paid and 70 free launches from
   one week in August 2026. Adding followers cuts the paid competition estimate
   by about 80%, and both versions are within noise. This fit stays preliminary
-  until 90% of launches since June 2024 have a follower count.
+  until 90% of launches in its range have a follower count. The range starts in
+  June 2024. After the one-time follower backfill, it ends at the last launch
+  the backfill covered, because later launches get follower counts only as the
+  free limit allows.
 - Fitting on 2022 to 2025 and testing on 16,383 paid launches from 2026 gives a
   rank correlation of 0.485, against 0.384 for a genre, year, and price
   baseline. Same-tier competition fits a little better than plain competition,

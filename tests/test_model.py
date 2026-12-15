@@ -525,3 +525,22 @@ def test_chance_test_draws_do_not_depend_on_the_other_indicators(frames, monkeyp
     monkeypatch.setattr(M, "PERMUTED", ("next_fest",))
     alone = M.chance_tests(*args)
     assert both["next_fest"]["draws_used"] > 0 and both["next_fest"] == alone["next_fest"]
+
+
+def test_follower_fit_range_ends_at_follower_to(frames, monkeypatch):
+    paid = frames[0]["paid"]
+    competition = "competition"
+    start, end = M.FOLLOWER_FROM, date(2025, 6, 30)
+    # open range: every launch from FOLLOWER_FROM counts
+    open_out = M.follower_fits(paid, False, competition)
+    assert open_out["range_from"] == start.isoformat() and open_out["range_to"] is None
+    assert open_out["eligible"] == int((paid["launch_date"] >= start).sum())
+    assert open_out["launches_to"] > end.isoformat()
+    # a fixed end: launches after it drop out of every count
+    monkeypatch.setattr(M, "FOLLOWER_TO", end)
+    out = M.follower_fits(paid, False, competition)
+    inside = paid[(paid["launch_date"] >= start) & (paid["launch_date"] <= end)]
+    assert out["range_from"] == "2024-06-01" and out["range_to"] == "2025-06-30"
+    assert out["eligible"] == len(inside) < open_out["eligible"]
+    assert out["games"] == int(inside["log_followers"].notna().sum())
+    assert out["launches_to"] <= "2025-06-30"
