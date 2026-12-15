@@ -139,13 +139,26 @@ Start (`REFRESH_BEFORE` is the day premium starts, UTC):
 
 ```bash
 cd ~/steam-launch-window && git pull
-systemd-run --user --unit=gp-bulk env REFRESH_BEFORE=YYYY-MM-DD scripts/server/run_gp_bulk.sh
+systemd-run --user --collect --unit=gp-bulk env REFRESH_BEFORE=YYYY-MM-DD "$HOME/steam-launch-window/scripts/server/run_gp_bulk.sh"
 ```
 
+If a start says the unit already exists, run `systemctl --user reset-failed gp-bulk` first.
+
 It collects for an hour, pushes `gp/` to Hugging Face, and repeats until
-`collect_gp` stops with `done` ("bulk run complete"). After a stop or reboot,
-start it again: it goes on from the hub copy. A failed push stops it with a
-message; fix that by hand, never overwrite the hub copy.
+`collect_gp` stops with `done` ("bulk run complete").
+
+- After a stop or reboot, start it again: it goes on from `_gp_bulk` and first
+  pushes what it has.
+- If a push stops it naming `gp/state.csv` or `gp/runs.csv`, another writer ran
+  (the Actions job). Turn `COLLECT_GP` off, move `_gp_bulk` aside
+  (`mv _gp_bulk _gp_bulk.old`), and start again: it pulls the hub copy and
+  redoes at most the last chunk. Never overwrite the hub copy.
+- The same fix applies when a first pull was cut off (`_gp_bulk` has files but
+  no `.hf_parent`).
+- Each checkpoint buffers about 450 MB of player points at 2000. Check
+  `free -h`, and set `GP_CHECKPOINT=500` when the Pi has under 2 GB free.
+- The weekly publish can fail if a GP push lands during its upload. Run the
+  publish again.
 
 Watch:
 
@@ -158,7 +171,8 @@ After it is done, for the rest of the paid month: `COLLECT_GP=on`,
 
 When the month ends, drop back: `GP_DAILY_BUDGET=95`, `GP_PLAYERS_SHARE=0`,
 delete `GP_INTERVAL`, and set `FOLLOWER_TO` in `analysis/model.py` to the
-backfill's last launch day, so the follower fit keeps a fixed range.
+newest launch day whose followers were pulled when the month ends (about 8 days
+before the end), so the follower fit keeps a fixed range.
 
 ## Keep them running after logout and reboots
 
