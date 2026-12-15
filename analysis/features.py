@@ -394,7 +394,9 @@ def load_followers(gp_dir: Path | None) -> dict[int, tuple[np.ndarray, np.ndarra
             when = pd.to_datetime(d[c], utc=True, format="ISO8601")
             d[c] = (when - pd.Timestamp(0, tz="UTC")) / pd.Timedelta(seconds=1)  # resolution differs by pandas version
         parts.append(d)
-    f = pd.concat(parts, ignore_index=True).sort_values("fetched_at", kind="stable")
+    f = pd.concat(parts, ignore_index=True)
+    del parts  # the per-file frames are not needed again; free them before the sorts
+    f = f.sort_values("fetched_at", kind="stable")
     f = f.drop_duplicates(["appid", "observed_at"], keep="last").rename(columns={"observed_at": "t"})
     f = f.sort_values(["appid", "t"])
     return {int(a): (g["t"].to_numpy(), g["followers"].to_numpy(dtype=float)) for a, g in f.groupby("appid")}

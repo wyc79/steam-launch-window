@@ -137,7 +137,8 @@ def month_schema(files: list[Path], columns: list[str], day_column: str | None):
 def monthly(src_dir: Path, out_dir: Path, columns: list[str], day_column: str | None = "snapshot_date") -> dict[str, int]:
     """Combine YYYY-MM-DD*.csv.gz files into YYYY-MM.parquet, with each file's day in
     `day_column` (no such column when None). One file is in memory at a time; the
-    month's schema comes from its first file."""
+    month's schema comes from its first file, except that a column that is all empty
+    there takes its type from the first later file with values."""
     import pyarrow.parquet as pq
 
     by_month: dict[str, list[Path]] = defaultdict(list)
@@ -402,8 +403,8 @@ trademarks of their owners. Whether you may reuse the data depends on Valve's
 terms for Steam data and on your local law. The `gp_` follower and player
 histories come from [Games Popularity](https://games-popularity.com) and are
 republished with its owner's permission (2026-10-12); credit them if you use them.
-The `gp/` folder holds the same points as gzip CSV, one file per fetch day,
-updated daily; the `gp_` configs are a weekly Parquet copy of them. It also holds
+The `gp/` folder holds the same points as gzip CSV part files, one per save and
+named by the run's start time, updated daily; the `gp_` configs are a weekly Parquet copy of them. It also holds
 `latest_followers.csv`, the newest follower count per game (appid, followers,
 observed_at), and `state.csv` and `runs.csv`, the collector's working files
 (what was fetched when, and with what result).

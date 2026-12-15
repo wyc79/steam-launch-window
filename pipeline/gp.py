@@ -5,8 +5,9 @@ with `nextCursor` (a timestamp) for the next, older page. Their times are UTC
 without an offset, with 0 to 7 fractional digits.
 
 Checked 2026-10-11: a game with no data returns 200 with `history: []`;
-an app they do not track returns 404. Limits: about 1,000 requests a day
-per key and per IP.
+an app they do not track returns 404. Limits (checked 2026-12-14): a free
+key gets 100 requests a day, no key is blocked, premium gets 200,000 a day
+and 3 a second.
 """
 
 from __future__ import annotations
