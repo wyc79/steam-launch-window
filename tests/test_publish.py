@@ -152,6 +152,24 @@ def test_a_part_file_with_an_empty_value_column_keeps_the_month_types(tmp_path):
     assert str(pq.read_schema(tmp_path / "out/2026-12.parquet").field("players").type) == "int64"
 
 
+def test_snapshot_month_with_an_all_empty_first_column_matches_the_old_concat(tmp_path):
+    cols = ["appid", "date", "price_cents"]
+    texts = {"2026-12-01.csv.gz": "appid,date,price_cents\n10,,\n11,,\n",
+             "2026-12-02.csv.gz": "appid,date,price_cents\n10,2026-12-20,999\n"}
+    for name, text in texts.items():
+        write_gz(tmp_path / "src" / name, text)
+    assert pub.monthly(tmp_path / "src", tmp_path / "out", cols) == {"2026-12": 3}
+    parts = []
+    for name in sorted(texts):
+        df = pub.read(tmp_path / "src" / name, cols)
+        df.insert(0, "snapshot_date", pd.to_datetime(name[:10]).date())
+        parts.append(df)
+    want = pd.concat(parts, ignore_index=True)
+    got = pd.read_parquet(tmp_path / "out/2026-12.parquet")
+    assert got.dtypes.astype(str).to_dict() == want.dtypes.astype(str).to_dict()
+    assert got["date"].tolist()[2] == pd.Timestamp("2026-12-20").date() and got["price_cents"].tolist()[2] == 999
+
+
 def test_default_card_grants_no_data_license(data, tmp_path, monkeypatch):
     d, events = data
     out = tmp_path / "out"

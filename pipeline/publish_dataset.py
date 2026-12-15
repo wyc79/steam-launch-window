@@ -86,7 +86,8 @@ def typed(df: pd.DataFrame, columns: list[str] | None = None) -> pd.DataFrame:
         elif col in BOOL_COLUMNS:
             df[col] = df[col].astype("boolean")
         elif col in DATE_COLUMNS:
-            df[col] = pd.to_datetime(df[col], errors="coerce").dt.date
+            days = pd.to_datetime(df[col], errors="coerce").dt.date
+            df[col] = days.astype(object).where(days.notna(), None)  # an all-empty column stays dates, not timestamps
         elif col in ("starts_at", "ends_at"):
             continue  # already UTC timestamps
         elif col in ("fetched_at", "observed_at"):  # ISO8601: with and without fractions of a second
@@ -106,6 +107,33 @@ def write(df: pd.DataFrame, path: Path) -> int:
     return len(df)
 
 
+def read_day(f: Path, columns: list[str], day_column: str | None) -> pd.DataFrame:
+    df = read(f, columns)
+    if day_column:
+        df.insert(0, day_column, pd.to_datetime(f.name[:10]).date())
+    return df
+
+
+def month_schema(files: list[Path], columns: list[str], day_column: str | None):
+    """Arrow schema of a month: the first file's, where a column that is all empty
+    there (so untyped) takes its type from the first later file that has values.
+    Reads one file at a time."""
+    import pyarrow as pa
+
+    schema = None
+    for f in files:
+        file_schema = pa.Schema.from_pandas(read_day(f, columns, day_column), preserve_index=False)
+        if schema is None:
+            schema = file_schema
+        else:
+            for i, field in enumerate(schema):
+                if pa.types.is_null(field.type) and not pa.types.is_null(file_schema.field(i).type):
+                    schema = schema.set(i, file_schema.field(i))
+        if not any(pa.types.is_null(x.type) for x in schema):
+            break
+    return schema
+
+
 def monthly(src_dir: Path, out_dir: Path, columns: list[str], day_column: str | None = "snapshot_date") -> dict[str, int]:
     """Combine YYYY-MM-DD*.csv.gz files into YYYY-MM.parquet, with each file's day in
     `day_column` (no such column when None). One file is in memory at a time; the
@@ -120,21 +148,15 @@ def monthly(src_dir: Path, out_dir: Path, columns: list[str], day_column: str | 
     for month, files in by_month.items():
         path = out_dir / f"{month}.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
-        schema, rows = None, 0
+        schema = month_schema(files, columns, day_column)
+        writer, rows = pq.ParquetWriter(path, schema), 0
         try:
             for f in files:
-                df = read(f, columns)
-                if day_column:
-                    df.insert(0, day_column, pd.to_datetime(f.name[:10]).date())
-                table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
-                if schema is None:
-                    schema = table.schema
-                    writer = pq.ParquetWriter(path, schema)
-                writer.write_table(table)
+                df = read_day(f, columns, day_column)
+                writer.write_table(pa.Table.from_pandas(df, schema=schema, preserve_index=False))
                 rows += len(df)
         finally:
-            if schema is not None:
-                writer.close()
+            writer.close()
         counts[month] = rows
     return counts
 
