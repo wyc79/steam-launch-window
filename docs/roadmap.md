@@ -1,6 +1,6 @@
 # Roadmap and status
 
-Last updated: 2026-10-15.
+Last updated: 2026-12-14.
 
 Two plans have run in parallel:
 - **The build plan** (Phases 0 to 4): endpoints, data pipeline, analysis, website, agent.
@@ -71,6 +71,17 @@ and nothing on either machine may call steamcommunity.com.
 - GitHub runs schedules in UTC and can start them hours late, so the weekly publish starts
   when the history run ends, not on its own cron.
 
+**Games Popularity cut (2026-10-25):** the free key now gets 100 requests a day.
+About 1 run in 5 got a 429 on its first request and lost the day. Players took the
+whole budget, so no follower history came in after 2026-10-24. Followers are known
+for 6,050 of 66,254 launches since 2024-03-15. `GP_DAILY_BUDGET` was set to 95 on
+2026-12-14. Branch `gp-premium-prep` (this PR) fixes the collector: players seek
+to launch + 31 days (one request), they get a share of the budget
+(`GP_PLAYERS_SHARE`, default 0.25) and followers get the rest, paid launches first;
+`--refresh-before` brings every game's followers up to date once; GP has its own
+workflow at 12:10 UTC with a retry at 16:10; and the publisher and features read GP
+files one at a time. `scripts/server/run_gp_bulk.sh` runs the premium month on the Pi.
+
 **Followers:** from the **Games Popularity API** (games-popularity.com). It reports the
 same number as Steam's community page (median gap 0.06% on 122 games) and gives each game's
 daily history back to 2024-03-15 in one request. Steam's community site blocks the IP after
@@ -92,12 +103,16 @@ estimates; the weekly events check fails as a reminder around Nov 7, 2026.
   No SteamDB scraping. No logged-in accounts.
 - Wishlist rank is the main hype signal. Followers are second.
 - Followers need not be fresh. Trend and history matter more, since this is not a tracking tool.
-- Games Popularity policy (900 requests a day, setting `GP_DAILY_BUDGET`), in this order:
-  1. players 35 to 60 days after each launch (first, because a missed game loses its first
-     month for good);
-  2. followers about 8 days after each launch (whole pre-launch series plus launch week);
-  3. every upcoming game with a date or a wishlist rank, once every 60 days;
-  4. the rest backfills games launched since 2024-03-15, paid games with 10+ reviews first.
+- Games Popularity policy on the free key (95 requests a day, setting `GP_DAILY_BUDGET`),
+  in this order: resumes; the players share of the budget (`GP_PLAYERS_SHARE`, 0.25
+  until the premium month ends, then 0); every followers job (post-launch followers put
+  paid launches first, then oldest); then the remaining players. Players seek to launch
+  plus 31 days, one request at any age.
+- One premium month ($10: 3 requests a second, 200,000 a day), then back to free. No
+  ongoing subscription, and no free source has follower history. In the month, every
+  launch's followers are brought up to date once and every launch gets players. After it,
+  the follower fit keeps a fixed launch range (`FOLLOWER_TO`) and free requests go to
+  followers for new paid launches.
 - Games Popularity data is public, under `gp/` in the same dataset. The daily job keeps it
   there directly; it is not on the data branch.
 - The data branch is the source of truth for Steam data. Hugging Face is a weekly copy
@@ -108,6 +123,12 @@ estimates; the weekly events check fails as a reminder around Nov 7, 2026.
   tag filtering; a Worker is only for the Phase 4 agent.
 
 ## Next steps, in order
+
+0. **Premium month** (after this PR is merged): probe with at most 5 free requests (old
+   hourly player data still kept; whether the cursor point itself is included; the shape
+   of wishlist rank history; how deep `/top-wishlist` goes; the wishlist field of
+   `/game/latest`), buy, run `run_gp_bulk.sh` on the Pi (about 165,000 requests, about
+   18 h), then drop back and set `FOLLOWER_TO` (README section 6 of `scripts/server`).
 
 1. **Phase 3 step 6:** the site is live (PR #31, first deploy 2026-10-14); PRs #33 to #37
    followed. Review and merge PR #38 (the demo mark). The first daily run after the merge
@@ -141,7 +162,7 @@ Optional later, on the Pi: first-day and first-week review counts for all launch
 | When | What |
 |---|---|
 | now | Drop the token's user-wide write scope; remove the Pi backfill service (`systemctl --user disable --now steam-history-backfill`) |
-| within days | When Games Popularity cuts the free limits, tell me the new numbers to set `GP_DAILY_BUDGET` (or pay) |
+| after the merge | Buy one premium month and run the 5-request probe first. Variables: `COLLECT_GP` off during the bulk run, then on with `GP_INTERVAL=0.4` and `GP_DAILY_BUDGET=20000` for the rest of the month; after the month `GP_DAILY_BUDGET=95`, `GP_PLAYERS_SHARE=0`, delete `GP_INTERVAL`, and set `FOLLOWER_TO` |
 | any time | Check the "Data rights" wording on the dataset card, with the Games Popularity credit |
 | Phase 4 | Set up the Tencent SCF function (mainland region) for the agent's China endpoint |
 | around Nov 7 | Replace the 2027 China holiday estimates when the official dates are out |
@@ -150,8 +171,8 @@ Optional later, on the Pi: first-day and first-week review counts for all launch
 
 - **Games Popularity is one small site** with no stated service level. If it goes away,
   followers fall back to a few manual community checks a day, and wishlist rank carries the
-  hype signal alone. Its free limits are about to shrink; the catch-up queues then take
-  longer, and the backfill may need a paid plan or a smaller scope.
+  hype signal alone. Its free limit is now 100 a day (since 2026-10-25); the catch-up queues
+  take long, so one premium month does the backfill.
 - **Steam endpoints change.** The weekly endpoint check catches most of it.
 - **GitHub disables scheduled workflows** in public repos after 60 days without activity.
   It is not verified whether bot commits count. GitHub emails before it happens.

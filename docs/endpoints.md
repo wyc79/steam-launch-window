@@ -18,7 +18,7 @@ anything here, and update this file when behavior changes.
 | App details | `IStoreBrowseService/GetItems` (bulk), `appdetails` (single) | no | works |
 | User tags | `GetItems` (with weights), SteamSpy (vote counts, released only) | no | works |
 | Followers | community `memberslistxml` `memberCount` | no | works, but blocks an IP for 8+ hours after ~60 requests; manual checks only |
-| Follower and player history | Games Popularity API (section 10) | yes, free | works, ~1,000 requests a day; **used** |
+| Follower and player history | Games Popularity API (section 10) | yes | works; free key 100 a day, premium 200,000 a day; **used** |
 | Reviews in a date window (1, 7, 30 days) | `IUserReviewsService/GetAppReviews` with a date range | no | works, same counts as `appreviews` (retired 2026-10-22) |
 | Tag names | `IStoreService/GetTagList` | no | works |
 | PICS / appinfo | `steam` Python lib, anonymous login | no | works locally, not tested in Actions |
@@ -338,11 +338,27 @@ Checked 2026-10-11 with about 40 requests without a key and about 140 with one.
 
 - Base `https://games-popularity.com/swagger/api`. Key in the `apiKey` query
   parameter (free after logging in). Without a key: 100 requests a day per IP.
-- **Limit:** the owner said (Discord, 2026-10-11) it is now about 1,000
-  requests a day per key and per IP, with paid higher limits possible later.
-  The docs still say 1 request per second and no daily quota (checked
-  2026-10-12). On 2026-10-12 the owner said free limits will be cut and a
-  paid plan added within days.
+- **Limits, as of 2026-12-14** (api-docs page and
+  `https://games-popularity.com/api/swagger/v1/swagger.json`): no key is
+  blocked; a free key gets 100 requests a day; premium ($10 a month) gets 3 a
+  second and 200,000 a day. The cut landed 2026-10-25. Before it the owner had
+  said about 1,000 a day. "1,000" now only means points per history page, or
+  apps per `/apps-list` page.
+- **No batching:** every per-game call takes one app ID.
+- **Lost days and the fix:** after the cut about 1 run in 5 got a 429 on its
+  first request, and the collector then refused to try again that day. Now a
+  429 on the first request does not block a later run, and the daily
+  workflow has a retry run.
+- **Other endpoints** (found in the swagger file, not used yet): `/game/reviews`,
+  `/game/price`, `/game/top-wishlist`, `/game/top-sellers`, `/game/latest`,
+  `/apps-list`, `/top-wishlist`, `/top-sellers`, and an undocumented
+  `/game/details`. Their depth and shape are checked by a probe of at most 5
+  requests before buying premium.
+- **`cursor` seeking:** `cursor` is a timestamp, and the page returned holds
+  points older than it (whether the cursor point itself is included is part
+  of the probe). A pull can start at a chosen time, for
+  example launch plus 31 days, so a game's first month of players is one
+  request at any age since 2024-03-15.
 - `GET /game/followers/{appid}` and `/game/players/{appid}`: history, newest
   first, up to 1,000 points per page, `nextCursor` (a timestamp, pass it back
   as `cursor`) for older pages. Followers are about one point a day, players
@@ -356,8 +372,8 @@ Checked 2026-10-11 with about 40 requests without a key and about 140 with one.
 - **History starts 2024-03-15**, so games launched since then have their
   pre-launch series. Of 27 sampled upcoming games, 22 were updated that day,
   3 were weeks or months old, and 2 had no data.
-- **Players:** hourly; one page covers about 41 days for a busy game, so the
-  first month after launch costs one request if pulled within 42 days.
+- **Players:** hourly; one page covers about 41 days for a busy game. With
+  `cursor` seeking, the first month costs one request at any age (due from day 32).
 - A single 429 sometimes comes on the first request of a run and clears on a
   retry 2 s later (seen twice).
 - No terms page. The owner allowed republishing (Discord, 2026-10-12); the
@@ -368,7 +384,7 @@ Checked 2026-10-11 with about 40 requests without a key and about 140 with one.
   5-page cap or the budget saves `resume_cursor` and goes on in a later run.
 - **Budget accounting:** the daily job counts its own requests in `runs.csv`
   (synced with `gp/` in the public dataset). Requests from other places with the same
-  key (manual scripts) or IP are not counted; the 900 budget leaves 100 for them.
+  key (manual scripts) or IP are not counted; the budget of 95 leaves 5 for them.
   Whether their day is UTC or a rolling 24 hours is not known.
 
 ## Recommendation

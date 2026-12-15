@@ -1,6 +1,6 @@
 # Long one-off jobs on a server
 
-Two jobs are too long for GitHub Actions or a laptop. They run once on an
+Some jobs are too long for GitHub Actions or a laptop. They run once on an
 always-on Linux box (e.g. a Raspberry Pi); after that, Actions only do the
 small daily and weekly increments.
 
@@ -9,6 +9,7 @@ small daily and weekly increments.
 | History backfill: 30-day review counts and the hidden Early Access check | about 70,000 | about 20 h at 1/s | `steam-history-backfill` |
 | Optional: first-day and first-week review counts for all launches since 2022 | about 100,000 | about 2 to 3 days | none, a one-off command (section 4) |
 | Free-game recount, then reviews by language for 1,000 launches | about 27,000 | about 7 to 8 h | none, `run_review_jobs.sh` (section 5) |
+| Games Popularity premium month: followers up to date, players for every launch | about 165,000 | about 18 h at 2.5 a second | none, `run_gp_bulk.sh` (section 6) |
 | ~~First follower scrape~~ | retired 2026-10-11 | | `steam-follower-scrape` |
 
 The follower scrape is retired: steamcommunity.com blocked the IP for 8+ hours
@@ -116,6 +117,48 @@ scp <user>@<server>:steam-launch-window/_data/history/games.csv _data/history/
 scp <user>@<server>:steam-launch-window/_data/history/reviews_by_language.csv _data/history/
 scp <user>@<server>:steam-launch-window/_data/history/language_sample_games.csv _data/history/
 ```
+
+## 6. Games Popularity premium month
+
+One month of the paid plan (3 requests a second, 200,000 a day) fills the gaps
+the free limit left: every launch's followers brought up to date once, and
+players for every launch. Then the key drops back to the free 100 a day.
+
+Before starting:
+- Buy the premium month and probe first (`docs/roadmap.md`, next steps).
+- Turn off the daily GP workflow (repository variable `COLLECT_GP=off`), so only
+  this script writes `gp/`.
+- Put `GP_API_KEY`, `HF_TOKEN` and `HF_DATASET_REPO` in `~/steam-launch-window/.env`.
+- Clone the data branch (the collector reads launches from it):
+
+```bash
+git clone --depth 1 -b data https://github.com/wyc79/steam-launch-window.git ~/steam-launch-data
+```
+
+Start (`REFRESH_BEFORE` is the day premium starts, UTC):
+
+```bash
+cd ~/steam-launch-window && git pull
+systemd-run --user --unit=gp-bulk env REFRESH_BEFORE=YYYY-MM-DD scripts/server/run_gp_bulk.sh
+```
+
+It collects for an hour, pushes `gp/` to Hugging Face, and repeats until
+`collect_gp` stops with `done` ("bulk run complete"). After a stop or reboot,
+start it again: it goes on from the hub copy. A failed push stops it with a
+message; fix that by hand, never overwrite the hub copy.
+
+Watch:
+
+```bash
+sudo journalctl _SYSTEMD_USER_UNIT=gp-bulk.service -f
+```
+
+After it is done, for the rest of the paid month: `COLLECT_GP=on`,
+`GP_INTERVAL=0.4` and `GP_DAILY_BUDGET=20000`.
+
+When the month ends, drop back: `GP_DAILY_BUDGET=95`, `GP_PLAYERS_SHARE=0`,
+delete `GP_INTERVAL`, and set `FOLLOWER_TO` in `analysis/model.py` to the
+backfill's last launch day, so the follower fit keeps a fixed range.
 
 ## Keep them running after logout and reboots
 
