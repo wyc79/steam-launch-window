@@ -1,0 +1,95 @@
+name: collect gp
+
+# Daily: pull follower and player history from Games Popularity within its
+# daily budget (see pipeline/collect_gp.py).
+#
+# The start time is fixed on purpose. GP's free quota seems to be a rolling 24
+# hours, so a run that starts earlier than yesterday's gets a 429 on its first
+# request and loses the day. This used to be a step of collect daily, whose
+# start moved with the length of the snapshot. The second schedule is a retry:
+# it only does work when the first run was cut by a first-request 429 or did
+# not run.
+#
+# Off by default. Repository variables (Settings > Secrets and variables >
+# Actions > Variables) turn parts on:
+#   COLLECT_GP=on         let the schedule run this job
+#   HF_DATASET_REPO       the public Hugging Face dataset; Games Popularity data lives under gp/ there
+#   GP_DAILY_BUDGET       requests per day (default 95)
+#   GP_INTERVAL           seconds between requests (default 1.2)
+#   GP_MAX_MINUTES        stop and save after this long (default 100)
+#   GP_PLAYERS_SHARE      share of the budget for players (default 0.25)
+# Secrets: GP_API_KEY, HF_TOKEN (write access to HF_DATASET_REPO).
+# The job refuses to start without gp/state.csv in the dataset, so a lost state
+# cannot restart every pull from scratch. For a first run, upload a gp/state.csv
+# that holds only its header line (see STATE_FIELDS in pipeline/collect_gp.py).
+# The job also keeps gp/latest_followers.csv (the newest count per game) for the
+# site build; when it is missing, the job downloads every followers file to build it
+# (a new dataset has none yet, so it starts from this run's points).
+# A manual run (Run workflow button) ignores COLLECT_GP.
+
+on:
+  schedule:
+    - cron: "10 12 * * *"  # main run
+    - cron: "10 16 * * *"  # retry
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gp-dataset
+  cancel-in-progress: false
+  queue: max  # wait in line instead of cancelling a waiting run
+
+jobs:
+  collect:
+    if: github.event_name == 'workflow_dispatch' || vars.COLLECT_GP == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/checkout@v4
+        with:
+          ref: data
+          path: _data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install ".[hf]"
+
+      - name: Games Popularity
+        env:
+          GP_API_KEY: ${{ secrets.GP_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+          GP_DAILY_BUDGET: ${{ vars.GP_DAILY_BUDGET }}
+          GP_INTERVAL: ${{ vars.GP_INTERVAL }}
+          GP_MAX_MINUTES: ${{ vars.GP_MAX_MINUTES }}
+          GP_PLAYERS_SHARE: ${{ vars.GP_PLAYERS_SHARE }}
+        run: |
+          python -m pipeline.hf_sync pull --repo "$HF_DATASET_REPO" --dest _hf --require gp/state.csv \
+            --file gp/runs.csv --file gp/latest_followers.csv
+          build=""
+          if [ ! -f _hf/gp/latest_followers.csv ]; then
+            # first run with the file: the collector builds it from every day's followers file,
+            # fetched at the pulled revision (unchanged files are left out of the push);
+            # --allow-none: a new dataset has no followers file yet (other errors still fail)
+            python -m pipeline.hf_sync fetch --repo "$HF_DATASET_REPO" --dest _hf \
+              --revision "$(cat _hf/.hf_parent)" --glob "gp/followers/*.csv.gz" --allow-none
+            build=--build-latest
+          fi
+          # exec: a cancel or timeout signals the step's shell; this way it reaches the collector,
+          # which then saves its progress and today's request count before exiting
+          exec python -m pipeline.collect_gp --data-dir _data --gp-dir _hf/gp --max-minutes "${GP_MAX_MINUTES:-100}" $build
+      - name: Save Games Popularity data
+        if: always()  # keep progress even if the collector stopped early
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+        run: |
+          if [ -f _hf/.hf_parent ]; then  # only after a complete pull
+            python -m pipeline.hf_sync push --repo "$HF_DATASET_REPO" --src _hf --message "gp $(date -u +%F)" --rebase
+          fi
