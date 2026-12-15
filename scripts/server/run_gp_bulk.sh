@@ -47,18 +47,29 @@ if [ ! -f "$GP_ROOT/.hf_parent" ]; then
     --require gp/state.csv --file gp/runs.csv --file gp/latest_followers.csv
 fi
 
+# Rows in runs.csv, and the last row's "stopped"; 0 and empty when the file is missing.
+runs_rows() {
+  .venv/bin/python - "$GP_ROOT/gp/runs.csv" <<'PY'
+import csv, os, sys
+p = sys.argv[1]
+print(len(list(csv.DictReader(open(p, newline="")))) if os.path.exists(p) else 0)
+PY
+}
 last_stopped() {
   .venv/bin/python - "$GP_ROOT/gp/runs.csv" <<'PY'
-import csv, sys
-rows = list(csv.DictReader(open(sys.argv[1], newline="")))
+import csv, os, sys
+p = sys.argv[1]
+rows = list(csv.DictReader(open(p, newline=""))) if os.path.exists(p) else []
 print(rows[-1]["stopped"] if rows else "")
 PY
 }
 
+failures=0
 while true; do
   git -C "$DATA_DIR" fetch --depth 1 origin data
   git -C "$DATA_DIR" reset --hard FETCH_HEAD
 
+  rows_before="$(runs_rows)"
   set +e
   .venv/bin/python -m pipeline.collect_gp --data-dir "$DATA_DIR" --gp-dir "$GP_ROOT/gp" \
     --budget "$GP_BUDGET" --gp-interval "$GP_INTERVAL" --max-minutes "$CHUNK_MINUTES" \
@@ -73,7 +84,20 @@ while true; do
     exit 1
   fi
 
-  stopped="$(last_stopped)"
+  # A chunk that wrote no new row failed before it started: never trust the old value.
+  stopped=""
+  if [ "$(runs_rows)" -gt "$rows_before" ]; then
+    stopped="$(last_stopped)"
+  fi
+  if [ -z "$stopped" ] || [ "$stopped" = running ]; then
+    failures=$((failures + 1))
+    if [ "$failures" -ge 3 ]; then
+      echo "collect_gp left no finished run row 3 times in a row; stopping. Check the log above." >&2
+      exit 1
+    fi
+  else
+    failures=0
+  fi
   echo "stopped: ${stopped:-unknown}"
   case "$stopped" in
     done) echo "bulk run complete"; exit 0 ;;
