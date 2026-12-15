@@ -170,6 +170,25 @@ def test_snapshot_month_with_an_all_empty_first_column_matches_the_old_concat(tm
     assert got["date"].tolist()[2] == pd.Timestamp("2026-12-20").date() and got["price_cents"].tolist()[2] == 999
 
 
+def test_snapshot_month_where_every_file_has_an_empty_date_column_matches_the_old_concat(tmp_path):
+    cols = ["appid", "date"]
+    names = ["2026-12-01.csv.gz", "2026-12-02.csv.gz"]
+    for name in names:
+        write_gz(tmp_path / "src" / name, "appid,date\n10,\n")
+    pub.monthly(tmp_path / "src", tmp_path / "out", cols)
+    parts = []
+    for name in names:
+        df = pub.read(tmp_path / "src" / name, cols)
+        df.insert(0, "snapshot_date", pd.to_datetime(name[:10]).date())
+        parts.append(df)
+    want = pd.concat(parts, ignore_index=True)
+    want_dir = tmp_path / "want.parquet"
+    want.to_parquet(want_dir, index=False)
+    assert pq.read_schema(tmp_path / "out/2026-12.parquet").field("date").type == pq.read_schema(want_dir).field("date").type
+    got = pd.read_parquet(tmp_path / "out/2026-12.parquet")
+    assert got.dtypes.astype(str).to_dict() == pd.read_parquet(want_dir).dtypes.astype(str).to_dict()
+
+
 def test_default_card_grants_no_data_license(data, tmp_path, monkeypatch):
     d, events = data
     out = tmp_path / "out"

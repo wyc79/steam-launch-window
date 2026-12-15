@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
 import yaml
 
 from . import collect_followers, collect_history, collect_upcoming, storage
@@ -86,8 +87,7 @@ def typed(df: pd.DataFrame, columns: list[str] | None = None) -> pd.DataFrame:
         elif col in BOOL_COLUMNS:
             df[col] = df[col].astype("boolean")
         elif col in DATE_COLUMNS:
-            days = pd.to_datetime(df[col], errors="coerce").dt.date
-            df[col] = days.astype(object).where(days.notna(), None)  # an all-empty column stays dates, not timestamps
+            df[col] = pd.to_datetime(df[col], errors="coerce").dt.date
         elif col in ("starts_at", "ends_at"):
             continue  # already UTC timestamps
         elif col in ("fetched_at", "observed_at"):  # ISO8601: with and without fractions of a second
@@ -116,20 +116,20 @@ def read_day(f: Path, columns: list[str], day_column: str | None) -> pd.DataFram
 
 def month_schema(files: list[Path], columns: list[str], day_column: str | None):
     """Arrow schema of a month: the first file's, where a column that is all empty
-    there (so untyped) takes its type from the first later file that has values.
-    Reads one file at a time."""
-    import pyarrow as pa
-
-    schema = None
+    there takes its type from the first later file with values in it (all empty
+    in every file: the first file's type). Reads one file at a time."""
+    schema, untyped = None, set()
     for f in files:
-        file_schema = pa.Schema.from_pandas(read_day(f, columns, day_column), preserve_index=False)
+        table = pa.Table.from_pandas(read_day(f, columns, day_column), preserve_index=False)
         if schema is None:
-            schema = file_schema
+            schema = table.schema
+            untyped = {i for i in range(len(schema)) if table.column(i).null_count == len(table)}
         else:
-            for i, field in enumerate(schema):
-                if pa.types.is_null(field.type) and not pa.types.is_null(file_schema.field(i).type):
-                    schema = schema.set(i, file_schema.field(i))
-        if not any(pa.types.is_null(x.type) for x in schema):
+            for i in sorted(untyped):
+                if table.column(i).null_count < len(table):
+                    schema = schema.set(i, table.schema.field(i))
+                    untyped.discard(i)
+        if not untyped:
             break
     return schema
 
@@ -138,7 +138,6 @@ def monthly(src_dir: Path, out_dir: Path, columns: list[str], day_column: str | 
     """Combine YYYY-MM-DD*.csv.gz files into YYYY-MM.parquet, with each file's day in
     `day_column` (no such column when None). One file is in memory at a time; the
     month's schema comes from its first file."""
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
     by_month: dict[str, list[Path]] = defaultdict(list)
