@@ -7,8 +7,8 @@ name: collect gp
 # hours, so a run that starts earlier than yesterday's gets a 429 on its first
 # request and loses the day. This used to be a step of collect daily, whose
 # start moved with the length of the snapshot. The second schedule is a retry:
-# it only does work when the first run was cut by a first-request 429 or did
-# not run.
+# it does the rest of the day's budget when the first run was cut by a 429 or
+# did not run (a 429 blocks later runs for 3 hours).
 #
 # Off by default. Repository variables (Settings > Secrets and variables >
 # Actions > Variables) turn parts on:

@@ -337,7 +337,7 @@ Not a Steam endpoint: a free third-party API, [games-popularity.com/api-docs](ht
 Checked 2026-10-11 with about 40 requests without a key and about 140 with one.
 
 - Base `https://games-popularity.com/swagger/api`. Key in the `apiKey` query
-  parameter (free after logging in). Without a key: 100 requests a day per IP.
+  parameter (free after logging in). Without a key every request is blocked.
 - **Limits, as of 2026-12-14** (api-docs page and
   `https://games-popularity.com/api/swagger/v1/swagger.json`): no key is
   blocked; a free key gets 100 requests a day; premium ($10 a month) gets 3 a
@@ -347,7 +347,8 @@ Checked 2026-10-11 with about 40 requests without a key and about 140 with one.
 - **No batching:** every per-game call takes one app ID.
 - **Lost days and the fix:** after the cut about 1 run in 5 got a 429 on its
   first request, and the collector then refused to try again that day. Now a
-  429 on the first request does not block a later run, and the daily
+  429 on the first request does not block a later run, a 429 after a finished
+  job blocks later runs for 3 hours (not the rest of the day), and the daily
   workflow has a retry run.
 - **Other endpoints** (found in the swagger file, not used yet): `/game/reviews`,
   `/game/price`, `/game/top-wishlist`, `/game/top-sellers`, `/game/latest`,

@@ -86,7 +86,7 @@ files one at a time. `scripts/server/run_gp_bulk.sh` runs the premium month on t
 same number as Steam's community page (median gap 0.06% on 122 games) and gives each game's
 daily history back to 2024-03-15 in one request. Steam's community site blocks the IP after
 about 60 requests, so it is not used. The owner allowed republishing on 2026-10-12, within
-the limits on their page, and said free limits will be cut and a paid plan added within days.
+the limits on their page, and said free limits would be cut and a paid plan added; the limits were cut on 2026-10-25.
 The first two manual runs (2026-10-12) used about 1,630 requests with no 429.
 
 **Hugging Face:** `strikeoo/steam-launch-data` (public). The weekly publish writes the

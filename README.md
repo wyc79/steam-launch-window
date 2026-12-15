@@ -48,7 +48,7 @@ commit the results to the `data` branch.
 | Script | Schedule | What it does |
 |---|---|---|
 | `pipeline.collect_upcoming` | daily | snapshot of all ~60,000 coming-soon games and their demos' release dates (a few minutes, about 210 requests) |
-| `pipeline.collect_gp` | daily, after the snapshot | follower and player history from Games Popularity, within a daily budget (see below) |
+| `pipeline.collect_gp` | daily at 12:10 UTC, retry at 16:10 | follower and player history from Games Popularity, within a daily budget (see below) |
 | `pipeline.collect_history` | weekly | lists games released since 2022, adds review counts for new ones |
 | `analysis.model` | weekly, after the history job | fits the launch model and commits `site/model.json` to the `data` branch, for the website |
 | `site` workflow | after the daily job, the model run and site changes on `main` | builds the website and deploys it to GitHub Pages |
@@ -66,7 +66,7 @@ does not start collecting:
 | Variable | Turns on |
 |---|---|
 | `COLLECT_DAILY=on` | the daily snapshot |
-| `COLLECT_GP=on` | the Games Popularity step in the daily job (also needs the `GP_API_KEY` and `HF_TOKEN` secrets and the `HF_DATASET_REPO` variable; `GP_DAILY_BUDGET` is optional, default 900) |
+| `COLLECT_GP=on` | the Games Popularity workflow, `collect-gp.yml` (also needs the `GP_API_KEY` and `HF_TOKEN` secrets and the `HF_DATASET_REPO` variable; `GP_DAILY_BUDGET` is optional, default 95) |
 | `COLLECT_HISTORY=on` | the weekly history job |
 | `ENDPOINT_CHECK=on` | the weekly endpoint smoke test (Steam endpoints, plus one Games Popularity request with the `GP_API_KEY` secret) |
 | `PUBLISH_DATASET=on` | the weekly upload to Hugging Face, which starts when the weekly history job ends (also needs the `HF_TOKEN` secret and `HF_DATASET_REPO` variable) |
@@ -92,24 +92,31 @@ community site blocks an IP for many hours after about 60 requests, so
 follower counts come from [Games Popularity](https://games-popularity.com).
 Their numbers match ours (median gap 0.06% on 122 games), and one request
 returns a game's whole daily follower series, so how often a game is pulled
-only decides how fresh its newest value is. Their free API allows about 1,000
-requests a day (the owner said on 2026-10-12 that free limits will be cut and a
-paid plan added; lower `GP_DAILY_BUDGET` to match). The daily job uses up to 900,
-in this order:
+only decides how fresh its newest value is. Their free key allows 100
+requests a day (cut from about 1,000 on 2026-10-25). `GP_DAILY_BUDGET` defaults
+to 95, which leaves 5 for manual checks. The job has its own workflow with a
+fixed start time (12:10 UTC, and a retry at 16:10 UTC), because a run that
+starts earlier than the day before can get a 429. In each run, in this order:
 
-1. players 35 to 60 days after each launch (hourly counts for the first month;
-   first, because a game missed by day 60 loses them for good)
-2. followers about 8 days after each launch (the whole pre-launch series)
-3. every upcoming game with a date or a wishlist rank, once every 60 days
-4. the rest backfills games launched since 2024-03-15, paid games with 10+ reviews first
+1. resumes of pulls that were cut short
+2. players, up to `GP_PLAYERS_SHARE` of the day's budget (default 0.25; set it
+   to 0 after the premium month): one request per launch, seeking to launch day
+   + 31 (hourly counts for the first month), for launches at least 32 days old
+3. every followers job: followers about 8 days after each launch (the whole
+   pre-launch series; paid launches first), every upcoming game with a date or
+   a wishlist rank once every 60 days, then the backfill of games launched
+   since 2024-03-15, paid games with 10+ reviews first
+4. the rest of the players
 
 A pull that gets nothing new (a failed request, no data yet, or a launch week
-Games Popularity has not reached) is retried after 1, 2, 4, 8 and 16 days, then
-left alone. A history longer than 5 pages is fetched over several runs, from
-where the last one stopped. A day that ended with a 429 is not retried until
-the next UTC day. Manual scripts with the same key (`scripts/compare_followers.py`)
-count against the same 1,000 a day but are not in the job's count: keep them
-under 100 a day.
+Games Popularity has not reached) is retried after 1, 2, 4, 8... days (at most
+32), then left alone. A history longer than 5 pages is fetched over several
+runs, from where the last one stopped. A run is not started for 3 hours after a
+run that ended with a 429 (a 429 on the first request does not count). Points
+are saved as part files `gp/{kind}/{YYYY-MM-DD}T{HHMMSS}-{NNN}.csv.gz`, one per
+save. Manual scripts with the same key (`scripts/compare_followers.py`) count
+against the same daily limit but are not in the job's count: keep them within
+the 5 left over.
 
 This data is republished, with the owner's permission (2026-10-12), under `gp/`
 in the public Hugging Face dataset, which the daily job also uses as its storage.
