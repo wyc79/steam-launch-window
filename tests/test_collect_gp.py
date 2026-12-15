@@ -549,6 +549,38 @@ def test_a_day_that_ended_rate_limited_does_not_start_again(tmp_path):
     assert client.requests_made == 0 and stats["stopped"] == "budget"
 
 
+def _rate_limited_row(started: datetime, jobs=5) -> dict:
+    return {"date": "2026-10-20", "started_at": started.isoformat(), "requests": 5,
+            "jobs": jobs, "stopped": "rate_limited"}
+
+
+def test_a_429_more_than_3_hours_ago_does_not_block_a_run(tmp_path):
+    storage.write_csv(tmp_path / "runs.csv", [_rate_limited_row(NOW - timedelta(hours=4))], cg.RUN_FIELDS)
+    client = FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 1))]})
+    stats = run(tmp_path, client, [job(1)], budget=95)
+    assert client.requests_made == 1 and stats["stopped"] == "done"
+    assert cg.used_today(tmp_path, "2026-10-20") == 6  # allowed was budget - used (5)
+
+
+def test_a_429_less_than_3_hours_ago_blocks_a_run(tmp_path):
+    storage.write_csv(tmp_path / "runs.csv", [_rate_limited_row(NOW - timedelta(hours=1))], cg.RUN_FIELDS)
+    client = FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 1))]})
+    run(tmp_path, client, [job(1)], budget=95)
+    assert client.requests_made == 0
+
+
+def test_a_first_request_429_never_blocks_even_when_recent(tmp_path):
+    storage.write_csv(tmp_path / "runs.csv", [_rate_limited_row(NOW - timedelta(minutes=5), jobs=0)], cg.RUN_FIELDS)
+    assert not cg.rate_limited_recently(tmp_path, NOW, 3)
+
+
+def test_the_wait_comes_from_the_policy(tmp_path):
+    storage.write_csv(tmp_path / "runs.csv", [_rate_limited_row(NOW - timedelta(hours=4))], cg.RUN_FIELDS)
+    client = FakeGP({1: [page("followers", ("2026-10-20T10:00:00", 1))]})
+    run(tmp_path, client, [job(1)], budget=95, policy=cg.Policy(rate_limit_wait_hours=6))
+    assert client.requests_made == 0
+
+
 def test_a_429_is_not_counted_against_the_game(tmp_path):
     state = {}
     run(tmp_path, FakeGP({1: [HTTPStatusError(429, "u")]}), [job(1)], state)
@@ -652,7 +684,7 @@ def test_hitting_the_ceiling_mid_pull_keeps_its_pages_and_resumes_tomorrow(tmp_p
     assert state[("players", 1)]["resume_cursor"] == "2026-09-01T00:00:00"
     assert read_points(tmp_path, "players")[0]["players"] == "50"
     assert storage.read_csv(tmp_path / "runs.csv")[0]["stopped"] == "rate_limited"
-    assert cg.rate_limited_today(tmp_path, "2026-10-20")
+    assert cg.rate_limited_recently(tmp_path, NOW, 3)
 
 
 def test_main_exits_0_when_the_daily_ceiling_stops_the_run(tmp_path, monkeypatch):

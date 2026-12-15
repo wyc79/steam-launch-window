@@ -33,8 +33,9 @@ alone by jobs 0, 1 and 3 (job 4 still pulls it once).
 The run stops when the day's budget is used (requests already made today, from
 runs.csv, count too), at the first 429 that outlasts the retries (the daily ceiling;
 a pull it cuts short keeps its pages and is resumed; exit code 0), or after too many
-errors in a row. A run on a UTC day that already ended with a 429 after at least one job does not start
-(a 429 on the first request does not block a later run). --max-minutes stops the run between
+errors in a row. A run does not start when a run on the same UTC day ended with a 429 after at least one job
+and began less than 3 hours earlier (Policy.rate_limit_wait_hours; the free quota looks like a
+rolling 24 hours, so the block is short). A 429 on the first request never blocks a later run. --max-minutes stops the run between
 jobs (never mid-pull) once it has lasted that long; the run ends as "time", exit code 0.
 --budget defaults to GP_DAILY_BUDGET or 95, --gp-interval to GP_INTERVAL or 1.2 seconds.
 
@@ -105,6 +106,7 @@ class Policy:
     backfill_since: date = date(2024, 3, 15)
     max_tries: int = 5           # pulls in a row with no new points before jobs 0, 1, 3 give up
     max_retry_wait: int = 32     # days
+    rate_limit_wait_hours: float = 3  # a 429 after a finished job blocks runs for this long
 
 
 @dataclass(frozen=True, order=True)
@@ -326,11 +328,23 @@ def used_today(gp_dir: Path, day: str) -> int:
     return sum(int(r["requests"] or 0) for r in storage.read_csv(gp_dir / "runs.csv") if r["date"] == day)
 
 
-def rate_limited_today(gp_dir: Path, day: str) -> bool:
-    """A run that got a 429 after at least one finished job. A 429 on the first request says
-    little about the day, so it does not block a later run."""
-    return any(r["date"] == day and r["stopped"] == "rate_limited" and int(r.get("jobs") or 0) > 0
-               for r in storage.read_csv(gp_dir / "runs.csv"))
+def rate_limited_recently(gp_dir: Path, now: datetime, wait_hours: float) -> bool:
+    """A run on this UTC day that got a 429 after at least one finished job and started less
+    than wait_hours before now. A 429 on the first request says little about the day, so it
+    does not block a later run. A start time that does not parse counts as blocking."""
+    day = now.date().isoformat()
+    for r in storage.read_csv(gp_dir / "runs.csv"):
+        if r["date"] != day or r["stopped"] != "rate_limited" or int(r.get("jobs") or 0) <= 0:
+            continue
+        try:
+            started = datetime.fromisoformat(r["started_at"])
+        except ValueError:
+            return True
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        if now - started < timedelta(hours=wait_hours):
+            return True
+    return False
 
 
 def pulled_row(job: Job, old: dict, res: gp.History, stamp: str, now: datetime, policy: Policy) -> dict:
@@ -377,8 +391,9 @@ def run(todo: list[Job], client, key: str, state: dict, gp_dir: Path, now: datet
         max_minutes: float | None = None, clock=time_monotonic) -> dict:
     day = now.date().isoformat()
     allowed = budget - used_today(gp_dir, day)
-    if rate_limited_today(gp_dir, day):
-        log.error("an earlier run today was rate limited; not starting until tomorrow (UTC)")
+    if rate_limited_recently(gp_dir, now, policy.rate_limit_wait_hours):
+        log.error("an earlier run was rate limited less than %g hours ago; not starting",
+                  policy.rate_limit_wait_hours)
         allowed = 0
     start = client.requests_made
     stamp = now.replace(microsecond=0).isoformat()
